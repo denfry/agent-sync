@@ -21,7 +21,9 @@ from typing import TextIO
 from . import db, locks, messages, paths, render, tasks
 from .models import AGENT_IDLE, AGENT_OFFLINE, Task
 
-FILE_EDIT_TOOLS = {"Edit", "Write", "MultiEdit"}
+# Tools whose use means "this agent is about to change a file". NotebookEdit
+# was missing, so notebook cells were edited straight through an active lock.
+FILE_EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 
 
 def read_hook_input(stream: TextIO | None = None) -> dict:
@@ -60,7 +62,7 @@ def _edited_path(payload: dict) -> str | None:
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         return None
-    path = tool_input.get("file_path")
+    path = tool_input.get("file_path") or tool_input.get("notebook_path")
     return path if isinstance(path, str) and path else None
 
 
@@ -81,7 +83,16 @@ def _maybe_auto_claim(conn: sqlite3.Connection, agent_id: str) -> Task | None:
     agent = db.get_agent(conn, agent_id)
     if agent is not None and agent.current_task_id:
         return None
-    return tasks.claim_next_task(conn, agent_id)
+    # Auto-claim is unattended, so it uses the cautious scheduler: skip work
+    # whose files another live agent already holds, and work this session has
+    # not declared the capability for. A human running `claim-next` can override
+    # both; a hook handing out work behind the user's back should not.
+    return tasks.claim_next_task(
+        conn,
+        agent_id,
+        capabilities=db.agent_capabilities(agent),
+        avoid_conflicts=True,
+    )
 
 
 def _auto_claim_note(task: Task) -> str:
@@ -120,12 +131,18 @@ def hook_session_start(
         # their TTL. Agents no longer need to remember a manual `gc`.
         db.gc_agents(conn)
         locks.gc_locks(conn)
+        # Trim the rolling logs while we are here. Both are bounded buffers, not
+        # archives; a repo left running for weeks would otherwise pay for every
+        # historic row on every database open.
+        db.gc_events(conn)
+        messages.gc_activity(conn)
         agent_id = _agent_id(payload)
         db.ensure_agent(
             conn,
             agent_id,
             session_id=payload.get("session_id"),
             cwd=payload.get("cwd"),
+            checkout=paths.checkout_id(payload.get("cwd")) or "main",
         )
         claimed = _maybe_auto_claim(conn, agent_id)
         if claimed is not None:
@@ -166,9 +183,21 @@ def hook_pre_tool_use(
             err.write(
                 f"[agent-sync] BLOCKED: {norm} is locked by {owner_name} "
                 f"[{lock.owner_agent_id}] until {lock.expires_at}{reason}.\n"
-                f"Coordinate via `agent-sync send --to {owner_name} "
-                f'--message "..."` or wait for the lock to expire.\n'
+                f"Wait for it with `agent-sync lock {norm} --wait=60`, or "
+                f'coordinate: `agent-sync send --to {owner_name} --message "..."`.'
+                f"\n"
             )
+            # Contention is worth recording: it is how an operator sees that two
+            # agents are fighting over a file, and how `status --changes-since`
+            # can tell an agent its edit was refused.
+            with db.transaction(conn):
+                db.record_event(
+                    conn,
+                    "lock.blocked_edit",
+                    agent_id=agent_id,
+                    subject=norm,
+                    data={"owner": lock.owner_agent_id},
+                )
             return 2  # fail closed
         db.heartbeat(conn, agent_id)
     except Exception:

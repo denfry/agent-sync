@@ -68,7 +68,10 @@ def test_block_task_records_reason(conn, make_agent):
     task = tasks.create_task(conn, "T", description="start")
     blocked = tasks.block_task(conn, "agent-a", task.id, "waiting on API")
     assert blocked.status == "blocked"
-    assert "waiting on API" in blocked.description
+    # The reason lives in its own column now (it used to be appended to the
+    # description, where it could not be cleared or read programmatically).
+    assert blocked.blocked_reason == "waiting on API"
+    assert blocked.description == "start"
 
 
 def test_ambiguous_title_raises(conn):

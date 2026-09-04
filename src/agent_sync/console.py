@@ -201,15 +201,37 @@ def format_status(conn: sqlite3.Connection, operator_id: str = OPERATOR_ID) -> s
     all_tasks = tasks.list_tasks(conn)
     open_tasks = [t for t in all_tasks if t.status in ("pending", "in_progress", "blocked")]
     lines.append(f"tasks ({len(open_tasks)} open / {len(all_tasks)} total):")
-    for t in all_tasks[:10]:
+    for t in open_tasks[:10]:
         owner = f" @{_resolve_name(conn, t.owner_agent_id)}" if t.owner_agent_id else ""
-        lines.append(f"  [{t.status}]{owner} {sanitize_terminal(t.title)}")
+        marks = []
+        unmet = tasks.unmet_dependencies(conn, t.id)
+        if unmet:
+            marks.append("waiting on " + ",".join(x.id for x in unmet))
+        if t.blocked_reason:
+            marks.append(sanitize_terminal(t.blocked_reason))
+        suffix = f"  ({'; '.join(marks)})" if marks else ""
+        lines.append(f"  [{t.status}]{owner} {sanitize_terminal(t.title)}{suffix}")
 
     live = locks.list_locks(conn, at=moment)
     lines.append(f"locks ({len(live)}):")
     for lk in live:
         reason = f" — {sanitize_terminal(lk.reason)}" if lk.reason else ""
         lines.append(f"  {sanitize_terminal(lk.file_path)} → {_resolve_name(conn, lk.owner_agent_id)}{reason}")
+
+    # Contention is the thing an operator most needs to see and cannot infer
+    # from a lock list: an agent that tried to edit a locked file and was refused.
+    blocked_edits = db.events_since(
+        conn, max(0, db.latest_seq(conn) - 200), limit=200, types=["lock.blocked_edit"]
+    )
+    if blocked_edits:
+        lines.append(f"blocked edits ({len(blocked_edits)} recent):")
+        for event in blocked_edits[-5:]:
+            who = _resolve_name(conn, event["agent_id"])
+            owner = _resolve_name(conn, (event["data"] or {}).get("owner"))
+            lines.append(
+                f"  {sanitize_terminal(who)} was refused "
+                f"{sanitize_terminal(event['subject'])} (held by {sanitize_terminal(owner)})"
+            )
 
     recent = messages.recent_messages(conn, limit=5)
     if recent:
@@ -233,6 +255,11 @@ Commands (you act as the human 'operator'):
   task new <title>           create a task
   task done <id|title>       mark a task done
   task block <id|title> :: <reason>   block a task
+  task unblock <id|title>    return a blocked/stuck task to the pool
+  task assign <id> <agent>   reassign a task and tell that agent
+  task deps <id|title>       show what a task is waiting on
+  agent <id|name>            inspect one agent: task, locks, unread
+  gc                         re-status stale agents, free abandoned locks
   decision <text>            record a shared decision
   status | agents | locks | tasks | msgs   print a snapshot
   help                       show this help
@@ -240,6 +267,70 @@ Commands (you act as the human 'operator'):
 """
 
 QUIT_COMMANDS = {"quit", "exit", "q"}
+
+
+def _find_agent(conn: sqlite3.Connection, needle: str) -> Agent | None:
+    """Resolve an agent by exact id, else by case-insensitive name."""
+    agent = db.get_agent(conn, needle)
+    if agent is not None:
+        return agent
+    lowered = needle.lower()
+    for candidate in db.list_agents(conn):
+        if candidate.name and candidate.name.lower() == lowered:
+            return candidate
+    return None
+
+
+def _inspect_agent(conn: sqlite3.Connection, agent: Agent) -> str:
+    """Everything an operator needs to decide whether to intervene."""
+    moment = db.now()
+    lines = [
+        f"{sanitize_terminal(agent.name)} [{db.effective_status(agent, at=moment)}]"
+        f" id={sanitize_terminal(agent.id)}",
+        f"  role: {sanitize_terminal(agent.role) or '(none)'}"
+        f"  checkout: {sanitize_terminal(agent.checkout) or '?'}",
+        f"  last seen: {agent.last_seen}"
+        f"  holds resources: {db.holds_resources(agent, at=moment)}",
+    ]
+    if agent.current_task_id:
+        try:
+            task = tasks.get_task(conn, agent.current_task_id)
+            lines.append(f"  task: {task.id} {sanitize_terminal(task.title)} [{task.status}]")
+        except AgentSyncError:
+            lines.append(f"  task: {sanitize_terminal(agent.current_task_id)} (missing)")
+    held = locks.locks_held_by(conn, agent.id, at=moment)
+    lines.append(f"  locks ({len(held)}):")
+    for lock in held:
+        lines.append(f"    {sanitize_terminal(lock.file_path)} until {lock.expires_at}")
+    unread = messages.inbox(conn, agent.id, unread_only=True)
+    lines.append(f"  unread messages: {len(unread)}")
+    return "\n".join(lines)
+
+
+def _dependency_tree(conn: sqlite3.Connection, identifier: str) -> str:
+    """Render what a task is waiting on, recursively — the 'why is this stuck' view."""
+    try:
+        root = tasks.find_task(conn, identifier)
+    except AgentSyncError as exc:
+        return f"error: {exc.message}"
+    lines: list[str] = []
+
+    def walk(task_id: str, depth: int, seen: set[str]) -> None:
+        if task_id in seen:
+            lines.append("  " * depth + "^ cycle detected here")
+            return
+        seen = seen | {task_id}
+        task = tasks.get_task(conn, task_id)
+        owner = f" @{_resolve_name(conn, task.owner_agent_id)}" if task.owner_agent_id else ""
+        lines.append(
+            "  " * depth + f"{task.id} [{task.status}]{owner} "
+            f"{sanitize_terminal(task.title)}"
+        )
+        for dep in tasks.task_dependencies(conn, task_id):
+            walk(dep, depth + 1, seen)
+
+    walk(root.id, 0, set())
+    return "\n".join(lines)
 
 
 def parse_command(line: str) -> tuple[str, str]:
@@ -333,15 +424,56 @@ def execute_command(
         if sub == "done":
             if not tail:
                 return "usage: task done <id|title>"
-            task = tasks.complete_task(conn, operator_id, tail)
+            # The operator is a human steering the board: their intent
+            # outranks an agent's ownership claim, so these force through.
+            task = tasks.complete_task(conn, operator_id, tail, force=True)
             return f"completed {task.id}: {sanitize_terminal(task.title)}"
         if sub == "block":
             ref, sep, reason = tail.partition("::")
             if not sep or not ref.strip() or not reason.strip():
                 return "usage: task block <id|title> :: <reason>"
-            task = tasks.block_task(conn, operator_id, ref.strip(), reason.strip())
+            task = tasks.block_task(
+                conn, operator_id, ref.strip(), reason.strip(), force=True
+            )
             return f"blocked {task.id}"
-        return "usage: task new|done|block ..."
+        if sub == "unblock":
+            if not tail:
+                return "usage: task unblock <id|title>"
+            task = tasks.release_task(conn, operator_id, tail, force=True)
+            return f"unblocked {task.id}: back in the pool, claimable again"
+        if sub == "assign":
+            ref, _, who = tail.partition(" ")
+            if not ref.strip() or not who.strip():
+                return "usage: task assign <id|title> <agent-id|name>"
+            target = _find_agent(conn, who.strip())
+            if target is None:
+                return f"no agent matching {who.strip()!r}"
+            task = tasks.claim_task(conn, target.id, ref.strip(), force=True)
+            messages.send_message(
+                conn,
+                operator_id,
+                target.id,
+                f"The operator assigned you task {task.id}. Start on it.",
+            )
+            return f"assigned {task.id} -> {sanitize_terminal(target.name)} (and told them)"
+        if sub == "deps":
+            if not tail:
+                return "usage: task deps <id|title>"
+            return _dependency_tree(conn, tail)
+        return "usage: task new|done|block|unblock|assign|deps ..."
+
+    if command == "agent":
+        if not rest:
+            return "usage: agent <id|name>"
+        target = _find_agent(conn, rest.strip())
+        if target is None:
+            return f"no agent matching {rest.strip()!r}"
+        return _inspect_agent(conn, target)
+
+    if command == "gc":
+        agents_changed = db.gc_agents(conn)
+        removed = locks.gc_locks(conn)
+        return f"gc: {agents_changed} agent(s) re-statused, {removed} lock(s) freed"
 
     if command == "decision":
         if not rest:

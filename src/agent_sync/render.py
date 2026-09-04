@@ -22,7 +22,7 @@ import json
 import re
 import sqlite3
 
-from . import db, git_utils, messages, tasks
+from . import db, git_utils, messages, paths, tasks
 from .models import (
     OPERATOR_ID,
     TASK_OPEN_STATUSES,
@@ -247,12 +247,21 @@ def status_payload(conn: sqlite3.Connection, current_agent_id: str) -> dict:
     unread = messages.inbox(conn, current_agent_id, unread_only=True)
 
     return {
+        "protocol_version": db.PROTOCOL_VERSION,
+        "schema_version": db.schema_version(conn),
+        # The event cursor this snapshot was taken at. Feed it back as
+        # ``status --changes-since`` (or ``events --since``) to receive only what
+        # happened after it, instead of re-reading the whole board every turn.
+        "cursor": db.latest_seq(conn),
+        "checkout": paths.checkout_id() or "main",
         "you": {
             "id": current_agent_id,
             "name": me.name if me else None,
             "status": db.effective_status(me, at=moment) if me else None,
+            "holds_resources": db.holds_resources(me, at=moment),
             "registered": me is not None,
             "current_task_id": me.current_task_id if me else None,
+            "capabilities": sorted(db.agent_capabilities(me)),
         },
         "active_agent_count": len(active),
         "agents": [
@@ -261,6 +270,9 @@ def status_payload(conn: sqlite3.Connection, current_agent_id: str) -> dict:
                 "name": a.name,
                 "role": a.role,
                 "status": db.effective_status(a, at=moment),
+                "holds_resources": db.holds_resources(a, at=moment),
+                "checkout": a.checkout,
+                "current_task_id": a.current_task_id,
             }
             for a in agents
         ],
@@ -359,4 +371,96 @@ def render_compact(conn: sqlite3.Connection, current_agent_id: str) -> str:
     if not others and not live_locks and not in_prog and not available:
         lines.append("- no other active agents, locks, or tasks to pick up")
 
+    return _frame("\n".join(lines))
+
+
+# --- incremental (delta) state ----------------------------------------------
+# Human-readable one-liners for the event types an agent actually needs to react
+# to. Anything absent renders generically; nothing is dropped silently.
+_EVENT_TEMPLATES = {
+    "agent.join": "{who} joined",
+    "agent.status": "{who} is now {to}",
+    "agent.stale": "{who} went stale (its locks and task are reclaimable)",
+    "agent.offline": "{who} went offline",
+    "task.created": "{who} created task {subject}",
+    "task.claimed": "{who} claimed task {subject}",
+    "task.completed": "{who} completed task {subject}",
+    "task.blocked": "{who} blocked task {subject}",
+    "task.released": "{who} released task {subject} back to the pool",
+    "lock.acquired": "{who} locked {subject}",
+    "lock.released": "{who} released {subject}",
+    "lock.expired": "{subject} was freed ({who} no longer holds it)",
+    "message.sent": "{who} sent a message",
+    "message.delivered": "a message was delivered to {who}",
+    "message.acknowledged": "{who} acknowledged a message",
+    "message.read": "{who} read a message",
+    "decision.recorded": "{who} recorded a decision",
+}
+
+
+def _event_line(conn: sqlite3.Connection, event: dict) -> str:
+    agent = db.get_agent(conn, event["agent_id"]) if event["agent_id"] else None
+    who = _safe(agent.name) if agent else _safe(event["agent_id"] or "system")
+    template = _EVENT_TEMPLATES.get(event["type"])
+    data = event.get("data") or {}
+    if template is None:
+        return f"{event['type']} {_safe(event.get('subject'))}".strip()
+    return template.format(
+        who=who,
+        subject=f"`{_safe(event.get('subject'))}`" if event.get("subject") else "",
+        to=_safe(str(data.get("to", ""))),
+    ).strip()
+
+
+def delta_payload(
+    conn: sqlite3.Connection,
+    current_agent_id: str,
+    since: int,
+    *,
+    limit: int = 100,
+) -> dict:
+    """What changed since cursor *since*, plus the cursor to use next time.
+
+    This is the token-cheap counterpart to :func:`status_payload`. A coding agent
+    re-reading the full board on every turn pays for state it already knows; what
+    it actually needs is "what happened while I was working". ``truncated`` tells
+    a caller that it fell too far behind and should take a full snapshot instead
+    of trusting the partial list.
+    """
+    events = db.events_since(conn, since, limit=limit + 1)
+    truncated = len(events) > limit
+    events = events[:limit]
+    cursor = events[-1]["seq"] if events else since
+    unread = messages.inbox(conn, current_agent_id, unread_only=True)
+    return {
+        "protocol_version": db.PROTOCOL_VERSION,
+        "since": since,
+        "cursor": cursor,
+        "latest": db.latest_seq(conn),
+        "truncated": truncated,
+        "count": len(events),
+        "unread": len(unread),
+        "events": events,
+    }
+
+
+def render_delta(
+    conn: sqlite3.Connection, current_agent_id: str, since: int, *, limit: int = 40
+) -> str:
+    """Framed Markdown summary of everything since cursor *since*."""
+    payload = delta_payload(conn, current_agent_id, since, limit=limit)
+    lines = [f"## agent-sync changes (cursor {payload['since']} -> {payload['cursor']})"]
+    if payload["truncated"]:
+        lines.append(
+            "- too many changes to list; run `agent-sync status --compact` for a "
+            "full snapshot"
+        )
+    if not payload["events"]:
+        lines.append("- nothing changed")
+    for event in payload["events"]:
+        lines.append(f"- {event['at'][11:19]} {_event_line(conn, event)}")
+    if payload["unread"]:
+        lines.append(
+            f"- you have {payload['unread']} unread message(s): `agent-sync inbox`"
+        )
     return _frame("\n".join(lines))
