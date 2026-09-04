@@ -49,3 +49,13 @@ class UsageError(AgentSyncError):
     """Raised for invalid command usage that argparse cannot catch on its own."""
 
     exit_code = 2
+
+
+class IncompatibleSchema(AgentSyncError):
+    """Raised when the coordination database was written by a newer client.
+
+    Schema growth is additive, so this should stay rare — but when it happens we
+    refuse rather than half-migrate a database we do not understand.
+    """
+
+    exit_code = 3

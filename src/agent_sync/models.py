@@ -45,6 +45,17 @@ OPERATOR_ID = "operator"
 OPERATOR_ROLE = "human operator"
 
 
+def _opt(row: Row, key: str, default=None):
+    """Read an optional column, tolerating a database written before it existed.
+
+    Every schema change agent-sync makes is additive, which is exactly what lets
+    an *older* client read a newer database — but the mirror case matters too: a
+    freshly-upgraded client may be handed a row from a table it has not migrated
+    yet. Reading through this helper keeps both directions non-fatal.
+    """
+    return row[key] if key in row.keys() else default
+
+
 @dataclass
 class Agent:
     id: str
@@ -56,6 +67,8 @@ class Agent:
     current_task_id: str | None
     created_at: str
     last_seen: str
+    capabilities: str | None = None
+    checkout: str | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -72,6 +85,8 @@ class Agent:
             current_task_id=row["current_task_id"],
             created_at=row["created_at"],
             last_seen=row["last_seen"],
+            capabilities=_opt(row, "capabilities"),
+            checkout=_opt(row, "checkout"),
         )
 
 
@@ -86,6 +101,9 @@ class Task:
     created_at: str
     updated_at: str
     completed_at: str | None
+    requires: str | None = None
+    blocked_reason: str | None = None
+    created_by: str | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -102,6 +120,9 @@ class Task:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             completed_at=row["completed_at"],
+            requires=_opt(row, "requires"),
+            blocked_reason=_opt(row, "blocked_reason"),
+            created_by=_opt(row, "created_by"),
         )
 
 
@@ -113,6 +134,7 @@ class Lock:
     created_at: str
     expires_at: str
     kind: str = LOCK_FILE
+    checkout: str | None = None
 
     @property
     def is_resource(self) -> bool:
@@ -129,7 +151,8 @@ class Lock:
             reason=row["reason"],
             created_at=row["created_at"],
             expires_at=row["expires_at"],
-            kind=row["kind"] if "kind" in row.keys() else LOCK_FILE,
+            kind=_opt(row, "kind", LOCK_FILE),
+            checkout=_opt(row, "checkout"),
         )
 
 
@@ -149,7 +172,6 @@ class Message:
 
     @classmethod
     def from_row(cls, row: Row) -> Message:
-        keys = row.keys()
         return cls(
             id=row["id"],
             sender_agent_id=row["sender_agent_id"],
@@ -157,8 +179,8 @@ class Message:
             body=row["body"],
             created_at=row["created_at"],
             read_at=row["read_at"],
-            reply_to=row["reply_to"] if "reply_to" in keys else None,
-            acked_at=row["acked_at"] if "acked_at" in keys else None,
+            reply_to=_opt(row, "reply_to"),
+            acked_at=_opt(row, "acked_at"),
         )
 
 
