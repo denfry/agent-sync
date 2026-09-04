@@ -62,7 +62,13 @@ where = ["src"]
 [tool.pytest.ini_options]
 minversion = "7.0"
 testpaths = ["tests"]
-addopts = "-ra"
+# The multi-process stress suite spawns dozens of interpreters and takes
+# seconds per test, so it is opt-in: `pytest` stays fast for the edit loop,
+# `pytest -m stress` (or `pytest tests/stress`) runs the adversarial suite.
+addopts = "-ra -m 'not stress'"
+markers = [
+    "stress: multi-process concurrency/crash tests (slow; opt in with -m stress)",
+]
 # Make the package importable from a source checkout without an editable install
 # so a bare `pytest -q` works from the repo root.
 pythonpath = ["src"]
