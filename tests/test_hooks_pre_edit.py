@@ -33,12 +33,30 @@ def test_pre_allows_owner_to_edit_own_locked_file(conn, make_agent, monkeypatch)
     assert hooks.hook_pre_tool_use(_payload("MultiEdit", "src/x.ts"), conn=conn) == 0
 
 
-@pytest.mark.parametrize("tool", ["Edit", "Write", "MultiEdit"])
+@pytest.mark.parametrize("tool", sorted(hooks.FILE_EDIT_TOOLS))
 def test_pre_supports_all_file_editing_tools(conn, make_agent, monkeypatch, tool):
+    """Driven off the real set, so adding a tool without a test is impossible."""
     make_agent("agent-a", name="backend")
     locks.acquire_lock(conn, "agent-a", "src/x.ts")
     monkeypatch.setenv("AGENT_SYNC_ID", "agent-b")
     assert hooks.hook_pre_tool_use(_payload(tool, "src/x.ts"), conn=conn) == 2
+
+
+def test_pre_blocks_a_notebook_by_its_own_path_key(conn, make_agent, monkeypatch):
+    """NotebookEdit sends ``notebook_path``, not ``file_path``.
+
+    Reading only ``file_path`` made every notebook edit invisible to the lock
+    check — and a notebook is exactly the kind of single large file two agents
+    collide on.
+    """
+    make_agent("agent-a", name="backend")
+    locks.acquire_lock(conn, "agent-a", "notebooks/analysis.ipynb")
+    monkeypatch.setenv("AGENT_SYNC_ID", "agent-b")
+    payload = {
+        "tool_name": "NotebookEdit",
+        "tool_input": {"notebook_path": "notebooks/analysis.ipynb"},
+    }
+    assert hooks.hook_pre_tool_use(payload, conn=conn) == 2
 
 
 def test_pre_ignores_non_editing_tools(conn, make_agent):

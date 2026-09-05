@@ -124,7 +124,8 @@ def find_task(conn: sqlite3.Connection, identifier: str) -> Task:
     if row is not None:
         return Task.from_row(row)
     rows = conn.execute(
-        "SELECT * FROM tasks WHERE lower(title) = lower(?) ORDER BY created_at",
+        "SELECT * FROM tasks WHERE lower(title) = lower(?) "
+        "ORDER BY created_at, rowid",
         (identifier,),
     ).fetchall()
     if not rows:
@@ -140,7 +141,7 @@ def list_tasks(conn: sqlite3.Connection, *, status: str | None = None) -> list[T
     if status:
         rows = conn.execute(
             "SELECT * FROM tasks WHERE status = ? "
-            "ORDER BY priority DESC, created_at",
+            "ORDER BY priority DESC, created_at, rowid",
             (status,),
         ).fetchall()
     else:
@@ -148,7 +149,7 @@ def list_tasks(conn: sqlite3.Connection, *, status: str | None = None) -> list[T
             "SELECT * FROM tasks ORDER BY "
             "CASE status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 "
             "WHEN 'pending' THEN 2 WHEN 'done' THEN 3 ELSE 4 END, "
-            "priority DESC, created_at"
+            "priority DESC, created_at, rowid"
         ).fetchall()
     return [Task.from_row(r) for r in rows]
 
@@ -171,7 +172,7 @@ def tasks_touching(conn: sqlite3.Connection, file_key: str) -> list[Task]:
     rows = conn.execute(
         "SELECT t.* FROM tasks t JOIN task_files f ON f.task_id = t.id "
         "WHERE f.file_path = ? AND t.status IN (?, ?, ?) "
-        "ORDER BY t.priority DESC, t.created_at",
+        "ORDER BY t.priority DESC, t.created_at, t.rowid",
         (file_key, TASK_PENDING, TASK_IN_PROGRESS, TASK_BLOCKED),
     ).fetchall()
     return [Task.from_row(r) for r in rows]
@@ -446,13 +447,17 @@ def candidate_tasks(
     ``agent-sync next --explain`` shows the whole ranking plus the reasons, so
     "why is there nothing for me to do?" always has a concrete answer.
 
-    Ordering is deterministic: priority (high first), then oldest first, then id.
+    Ordering is deterministic and total: priority (high first), then oldest
+    first, then insertion order (``rowid``). The last tiebreak is not decoration
+    — ``created_at`` has ~16 ms resolution on Windows, so tasks created in one
+    burst share a timestamp routinely; breaking that tie on the random task id
+    would hand out work in an order no human could predict from the board.
     """
     moment = at or db.now()
     caps = capabilities if capabilities is not None else set()
     rows = conn.execute(
         "SELECT * FROM tasks WHERE status IN (?, ?) "
-        "ORDER BY priority DESC, created_at, id",
+        "ORDER BY priority DESC, created_at, rowid",
         (TASK_PENDING, TASK_IN_PROGRESS),
     ).fetchall()
 
