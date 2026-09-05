@@ -55,28 +55,35 @@ Status legend: `[x]` shipped on this branch · `[ ]` planned · `[~]` in progres
 - [x] Operator console: inspect agent, reassign, unblock, dependency tree,
   refused-edit (contention) feed, gc.
 
-### Remaining in this cycle
+### Verification and documentation
 
-- [~] **Adversarial multi-process test suite** (`tests/stress/`): lock race,
-  task race, crash recovery, worktree domains, messaging, high-contention
-  append, cold-start regression guard, kill-during-write integrity.
-- [ ] Fast unit tests for every new invariant (worktree keys, case folding,
-  `holds_resources`, ownership refusal, cycles, delta sync, doctor, adapters,
-  risk, MCP wire protocol).
-- [ ] [INVARIANTS.md](INVARIANTS.md) — the invariants, each mapped to the test
-  that enforces it.
-- [ ] [SECURITY_MODEL.md](SECURITY_MODEL.md) — trust boundaries, prompt
+- [x] **Adversarial multi-process test suite** (`tests/stress/`, 22 tests): lock
+  race, task race, crash recovery, worktree domains, messaging, high-contention
+  append, cold-start regression guard, kill-during-write integrity. It found one
+  further defect on its own — `append` re-acquiring a lock the caller already
+  held, resetting its TTL and reason (P2-1).
+- [x] Fast unit tests for every new invariant (333 total, up from 159): worktree
+  keys, case folding, `holds_resources`, ownership refusal, cycles, delta sync,
+  doctor, adapters, risk, MCP wire protocol. These found the task-ordering
+  tiebreak bug (P2-4).
+- [x] Migration test from **every** previously released schema — v0.1.0 … v0.4.0,
+  copied verbatim out of the tags into `tests/legacy_schemas/`.
+- [x] [INVARIANTS.md](INVARIANTS.md) — 32 invariants, each mapped to the test
+  that enforces it, plus the deliberate *non*-invariants.
+- [x] [ARCHITECTURE_AUDIT.md](ARCHITECTURE_AUDIT.md) — every finding, and why
+  each one was silent.
+- [x] [SECURITY_MODEL.md](SECURITY_MODEL.md) — trust boundaries, prompt
   injection, path traversal, terminal escapes, what agent-sync does *not*
   defend against.
-- [ ] [BENCHMARKS.md](BENCHMARKS.md) + committed raw results from a
+- [x] [BENCHMARKS.md](BENCHMARKS.md) + committed raw results from a
   deterministic simulation comparing: no coordination / tasks only / tasks +
-  locks + messaging.
-- [ ] [EVENTS.md](EVENTS.md), [PROTOCOL.md](PROTOCOL.md),
+  locks.
+- [x] [EVENTS.md](EVENTS.md), [PROTOCOL.md](PROTOCOL.md),
   [AGENT_INTEROP.md](AGENT_INTEROP.md).
-- [ ] README rewrite: the problem in the first screen, a reproducible 3-agent
-  demo, honest capability table.
-- [ ] Skill update for the new commands; CI job for the stress suite; migration
-  test from every previously released schema.
+- [x] README rewrite: the problem in the first screen, a reproducible demo, an
+  honest capability table.
+- [x] Skill update for the new commands; CI job for the stress suite on Linux
+  and Windows, plus the fast suite on macOS.
 
 ---
 
@@ -153,8 +160,36 @@ Status legend: `[x]` shipped on this branch · `[ ]` planned · `[~]` in progres
 
 ---
 
-## Version recommendation
+## Version recommendation: **0.5.0**
 
-Deferred to the final report, and it will be argued from the diff: this cycle
-fixes two lock-bypass bugs and changes ownership semantics, which is more than a
-patch and less than a promise of long-term API stability.
+Argued from the diff rather than from how much work it was.
+
+**Why not a patch.** Two lock-bypass bugs were fixed (P0-1, P0-2), ownership
+semantics changed, task ordering changed, and five commands were added. A patch
+release implies "nothing you can observe changed", and that is not true here.
+
+**Why not 1.0.** 1.0 is a promise about the *surface*, and two changes already on
+the plan are non-additive: per-agent message delivery cursors (replacing the
+`message_deliveries` table) and a recorded lock-waiter queue. Making that promise
+now would mean either breaking it or abandoning both.
+
+**Why the semantics changes do not force a major.** No command, flag or JSON
+field was removed or renamed; exit codes are unchanged; the schema is additive,
+so mixed versions coordinate safely in one repo. A script written against v0.4.0
+still runs.
+
+**What the release notes must say out loud**, because the number will not:
+
+1. **Locks and task ownership now survive an idle pause.** Previously an agent's
+   locks were released the instant it went `idle` — which Claude Code triggers on
+   `/clear` and on compaction, while the session is still working. They are now
+   released by staleness (15 minutes, `AGENT_SYNC_STALE_MINUTES`) instead. If you
+   depended on the old behaviour, that dependency was on a bug.
+2. **A task belongs to whoever claimed it.** `complete-task`, `block-task` and
+   `release-task` now refuse a task another live agent owns; pass `--force` to
+   override. Automation that closed tasks on someone else's behalf needs the flag.
+3. **Lock keys changed inside linked git worktrees** (`@<worktree>/<path>`). Any
+   lock recorded by an older client in a worktree simply will not be found by the
+   new one — which is correct, since the old key was never enforceable anyway.
+4. **Task ordering ties now break on insertion order, not on the task id.** Any
+   test asserting the old (random) order will need updating.

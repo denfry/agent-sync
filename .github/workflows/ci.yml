@@ -28,12 +28,22 @@ jobs:
         run: ruff check .
 
   test:
-    name: test (py${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: test (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        # Linux covers the supported Python range. Windows and macOS are not
+        # padding: two of this project's bugs were platform-specific (lock keys
+        # on a case-insensitive filesystem, and a task ordering tiebreak that
+        # only surfaced at Windows' ~16 ms clock resolution), and neither is
+        # reproducible on Linux.
+        include:
+          - { os: ubuntu-latest, python-version: "3.10" }
+          - { os: ubuntu-latest, python-version: "3.11" }
+          - { os: ubuntu-latest, python-version: "3.12" }
+          - { os: windows-latest, python-version: "3.12" }
+          - { os: macos-latest, python-version: "3.12" }
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -42,6 +52,12 @@ jobs:
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: ${{ matrix.python-version }}
+
+      - name: Configure git for the worktree tests
+        run: |
+          git config --global user.email "ci@example.invalid"
+          git config --global user.name "ci"
+          git config --global init.defaultBranch main
 
       - name: Install (editable + test deps)
         run: |
@@ -53,3 +69,42 @@ jobs:
 
       - name: Smoke test the acceptance flow
         run: python scripts/dev-smoke-test.py
+
+  stress:
+    # The adversarial suite: dozens of real OS processes racing for locks and
+    # tasks, plus workers SIGKILLed mid-transaction. It is excluded from the
+    # default `pytest` run because it takes minutes, so it needs its own job or
+    # it never runs at all. Both platforms, because process and filesystem
+    # semantics differ where it matters.
+    name: stress (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Configure git for the worktree tests
+        run: |
+          git config --global user.email "ci@example.invalid"
+          git config --global user.name "ci"
+          git config --global init.defaultBranch main
+
+      - name: Install (editable + test deps)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run the multi-process stress suite
+        run: pytest -m stress -ra
+
+      - name: Coordination benchmark (must stay deterministic)
+        run: python scripts/benchmark.py
