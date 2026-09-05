@@ -1,0 +1,20 @@
+agent-sync coordination benchmark
+
+  seed 20260905, 4 agents, 40 units, 25 files, 400 tick cap
+
+                        no coordination       tasks only    tasks + locks
+-------------------------------------------------------------------------
+units finished                       40               40               40
+times work was done                  53               40               40
+duplicate work                       13                0                0
+conflicting edits                    71               23                0
+wasted agent-ticks                  308               62                0
+ticks to drain board                 64               48               48
+deferred by a lock                    0                0                0
+
+context an agent reads per turn to stay in sync:
+  whole board (status --json)    22949 B
+  delta (--changes-since)          828 B   (96% less)
+  header (SessionStart summary)    578 B   (lossy by design)
+
+wrote docs/benchmarks/default.json

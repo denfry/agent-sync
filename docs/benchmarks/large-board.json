@@ -1,0 +1,58 @@
+{
+  "config": {
+    "seed": 20260905,
+    "agents": 8,
+    "tasks": 120,
+    "files": 60,
+    "ticks": 400
+  },
+  "workload": {
+    "units": 120,
+    "distinct_files": 59,
+    "shared_files": 55
+  },
+  "results": [
+    {
+      "arm": "no coordination",
+      "completed": 152,
+      "unique_completed": 120,
+      "duplicate_work": 32,
+      "conflicting_edits": 126,
+      "wasted_ticks": 567,
+      "makespan": 90,
+      "blocked_attempts": 0,
+      "context_bytes_board": 0,
+      "context_bytes_delta": 0,
+      "context_bytes_header": 0,
+      "turns": 0
+    },
+    {
+      "arm": "tasks only",
+      "completed": 120,
+      "unique_completed": 120,
+      "duplicate_work": 0,
+      "conflicting_edits": 43,
+      "wasted_ticks": 107,
+      "makespan": 69,
+      "blocked_attempts": 0,
+      "context_bytes_board": 10902530,
+      "context_bytes_delta": 195948,
+      "context_bytes_header": 113018,
+      "turns": 164
+    },
+    {
+      "arm": "tasks + locks",
+      "completed": 120,
+      "unique_completed": 120,
+      "duplicate_work": 0,
+      "conflicting_edits": 0,
+      "wasted_ticks": 0,
+      "makespan": 71,
+      "blocked_attempts": 0,
+      "context_bytes_board": 12549845,
+      "context_bytes_delta": 277056,
+      "context_bytes_header": 168135,
+      "turns": 180
+    }
+  ]
+}
