@@ -546,12 +546,16 @@ def cmd_append(args: argparse.Namespace) -> int:
         if not args.no_newline and content and not content.endswith("\n"):
             content += "\n"
         reason = args.reason or "append"
-        # Appending under a lock we *already* hold must not release it on the way
-        # out: that would silently drop a lock the agent is relying on for a
-        # longer edit. Only a lock this command took is released afterwards.
+        # A lock we *already* hold is left completely alone. Re-acquiring it
+        # would overwrite the reason and reset the TTL of a lock taken for a
+        # longer edit — an agent holding `src/app.py` for a four-hour refactor
+        # would come back to a one-hour lock labelled "append" — and releasing
+        # it afterwards would drop a lock the agent is still relying on.
         held_before = locks.active_lock_for(conn, norm)
         already_mine = held_before is not None and held_before.owner_agent_id == agent_id
-        if args.wait is not None:
+        if already_mine:
+            pass
+        elif args.wait is not None:
             locks.acquire_lock_blocking(
                 conn,
                 agent_id,

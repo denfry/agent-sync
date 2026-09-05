@@ -2,8 +2,9 @@
 
 Every test here is marked ``stress`` and excluded from the default ``pytest``
 run (see ``pyproject.toml``): they spawn dozens of interpreters and take
-seconds, not milliseconds. Run them with ``pytest -m stress`` or
-``pytest tests/stress``.
+seconds, not milliseconds. Run them with ``pytest -m stress`` — the ``-m`` is
+required even when naming this directory, since the default deselection in
+``addopts`` applies there too.
 """
 
 from __future__ import annotations
@@ -14,10 +15,21 @@ from pathlib import Path
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def _stress_marker(request):
-    """Every test in this package is a stress test, without repeating the mark."""
-    request.node.add_marker(pytest.mark.stress)
+def pytest_collection_modifyitems(items):
+    """Mark every test in this package ``stress``, without repeating the mark.
+
+    This has to happen at *collection* time: an autouse fixture that adds the
+    marker runs too late for ``-m 'not stress'`` to deselect anything, so the
+    slow suite would silently run on every plain ``pytest``.
+    """
+    here = Path(__file__).parent
+    for item in items:
+        try:
+            inside = Path(str(item.fspath)).parent == here
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            continue
+        if inside:
+            item.add_marker(pytest.mark.stress)
 
 
 @pytest.fixture

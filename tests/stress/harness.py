@@ -13,8 +13,8 @@ Two things make these tests deterministic enough for CI:
 * **invariants, not timings** — assertions are about impossible states ("two
   agents own one task"), never about who won.
 
-Workers are launched via ``python -m tests.stress.worker`` so they import the
-same source tree the test does, with no packaging step.
+Workers run ``tests/stress/worker.py`` directly with ``src`` on ``PYTHONPATH``,
+so they import the same source tree the test does with no packaging step.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import os
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -54,9 +54,27 @@ class WorkerResult:
         return self.payload.get("err")
 
 
-def _env(root: Path, agent_id: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+@dataclass
+class Spec:
+    """One worker in a heterogeneous swarm."""
+
+    agent_id: str
+    action: str
+    args: list[str] = field(default_factory=list)
+    root: Path | None = None
+    cwd: Path | None = None
+    env: dict[str, str] | None = None
+
+
+def _env(
+    root: Path | None, agent_id: str, extra: dict[str, str] | None = None
+) -> dict[str, str]:
     env = dict(os.environ)
-    env["AGENT_SYNC_ROOT"] = str(root)
+    if root is not None:
+        env["AGENT_SYNC_ROOT"] = str(root)
+    else:
+        # Let the worker discover the repo/worktree for real.
+        env.pop("AGENT_SYNC_ROOT", None)
     env["AGENT_SYNC_ID"] = agent_id
     env["PYTHONPATH"] = os.pathsep.join(
         [str(SRC), *(p for p in (env.get("PYTHONPATH"),) if p)]
@@ -72,7 +90,7 @@ def _env(root: Path, agent_id: str, extra: dict[str, str] | None = None) -> dict
 
 
 def spawn(
-    root: Path,
+    root: Path | None,
     agent_id: str,
     action: str,
     barrier: float,
@@ -88,7 +106,7 @@ def spawn(
         "--agent",
         agent_id,
         "--root",
-        str(root),
+        str(root) if root is not None else "",
         "--action",
         action,
         "--barrier",
@@ -101,7 +119,7 @@ def spawn(
         stderr=subprocess.PIPE,
         text=True,
         env=_env(root, agent_id, env),
-        cwd=str(cwd or root),
+        cwd=str(cwd or root or REPO_ROOT),
     )
 
 
@@ -133,14 +151,54 @@ def run_swarm(
     lead: float = BARRIER_LEAD_SECONDS,
     cwd: Path | None = None,
 ) -> list[WorkerResult]:
-    """Launch *count* workers that all act at the same instant, and collect them."""
+    """Launch *count* identical workers that act at the same instant."""
+    return run_specs(
+        [
+            Spec(f"{prefix}{i:02d}", action, args=list(args or []), root=root, cwd=cwd)
+            for i in range(count)
+        ],
+        lead=lead,
+    )
+
+
+def run_specs(
+    specs: list[Spec], *, lead: float = BARRIER_LEAD_SECONDS
+) -> list[WorkerResult]:
+    """Launch a heterogeneous swarm; every worker acts at the same instant."""
     barrier = time.time() + lead
     procs = [
-        (f"{prefix}{i:02d}", spawn(root, f"{prefix}{i:02d}", action, barrier,
-                                   args=args, cwd=cwd))
-        for i in range(count)
+        (
+            spec.agent_id,
+            spawn(
+                spec.root,
+                spec.agent_id,
+                spec.action,
+                barrier,
+                args=spec.args,
+                env=spec.env,
+                cwd=spec.cwd,
+            ),
+        )
+        for spec in specs
     ]
     return [collect(proc, agent_id) for agent_id, proc in procs]
+
+
+def start_background(specs: list[Spec], *, lead: float = 1.0) -> list[subprocess.Popen]:
+    """Launch workers that are expected to be killed rather than collected."""
+    barrier = time.time() + lead
+    return [
+        spawn(
+            spec.root,
+            spec.agent_id,
+            spec.action,
+            barrier,
+            args=spec.args,
+            env=spec.env,
+            cwd=spec.cwd,
+        )
+        for spec in specs
+    ]
 
 
 def open_db(root: Path):
@@ -150,3 +208,19 @@ def open_db(root: Path):
     from agent_sync import db
 
     return db.connect()
+
+
+def open_db_at(db_file: Path):
+    """Open a database by explicit path, leaving ``AGENT_SYNC_ROOT`` alone.
+
+    The worktree tests deliberately run with no root override so discovery is
+    exercised for real; inspecting their database must not re-introduce one.
+    """
+    sys.path.insert(0, str(SRC))
+    from agent_sync import db
+
+    return db.connect(db_file)
+
+
+def coordination_db(root: Path) -> Path:
+    return root / ".claude" / "coordination" / "state.sqlite"
