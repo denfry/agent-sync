@@ -56,12 +56,16 @@ class Agent:
     current_task_id: str | None
     created_at: str
     last_seen: str
+    current_file: str | None = None
+    progress: int | None = None
+    note: str | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
     def from_row(cls, row: Row) -> Agent:
+        keys = row.keys()
         return cls(
             id=row["id"],
             name=row["name"],
@@ -72,6 +76,9 @@ class Agent:
             current_task_id=row["current_task_id"],
             created_at=row["created_at"],
             last_seen=row["last_seen"],
+            current_file=row["current_file"] if "current_file" in keys else None,
+            progress=row["progress"] if "progress" in keys else None,
+            note=row["note"] if "note" in keys else None,
         )
 
 

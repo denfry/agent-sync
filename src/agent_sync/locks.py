@@ -8,13 +8,13 @@ by :func:`gc_locks`.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 from datetime import datetime
 
 from . import db
-from .db import DEFAULT_LOCK_TTL_MINUTES
-from .errors import LockConflict
+from .errors import LockConflict, NotFound
 from .models import LOCK_FILE, Lock
 
 
@@ -45,7 +45,7 @@ def acquire_lock(
     file_path: str,
     *,
     reason: str | None = None,
-    ttl_minutes: int = DEFAULT_LOCK_TTL_MINUTES,
+    ttl_minutes: int | None = None,
     kind: str = LOCK_FILE,
 ) -> Lock:
     """Acquire (or refresh) a lock on *file_path* for *agent_id*.
@@ -55,6 +55,7 @@ def acquire_lock(
     distinguishes a normal file-path lock from an arbitrary named resource lock
     (``LOCK_RESOURCE``); both share the ``locks`` table keyed by *file_path*.
     """
+    ttl_minutes = _check_ttl(ttl_minutes)
     moment = db.now()
     with db.transaction(conn):
         row = conn.execute(
@@ -101,7 +102,7 @@ def acquire_lock_blocking(
     file_path: str,
     *,
     reason: str | None = None,
-    ttl_minutes: int = DEFAULT_LOCK_TTL_MINUTES,
+    ttl_minutes: int | None = None,
     kind: str = LOCK_FILE,
     wait_seconds: float,
     poll_seconds: float = 0.5,
@@ -130,6 +131,87 @@ def acquire_lock_blocking(
             if remaining <= 0:
                 raise
             time.sleep(min(poll_seconds, remaining))
+
+
+def _check_ttl(ttl_minutes: int | None) -> int:
+    """Default a missing lock lifetime to the configured TTL.
+
+    Positivity is enforced at the user-facing boundary (CLI/MCP argument
+    parsing); the library accepts any value so tests can create expired locks.
+    """
+    return db.default_lock_ttl() if ttl_minutes is None else ttl_minutes
+
+
+def renew_lock(
+    conn: sqlite3.Connection,
+    agent_id: str,
+    file_path: str,
+    *,
+    ttl_minutes: int | None = None,
+) -> Lock:
+    """Extend a lock you hold to *ttl_minutes* from now (the lease renewal).
+
+    Raises :class:`NotFound` if there is no lock, and :class:`LockConflict` if it
+    belongs to someone else. An expired lock you still own is revived only when
+    no other agent took it over in the meantime (taking over deletes/rewrites the
+    row, so ownership is the only thing to check).
+    """
+    ttl_minutes = _check_ttl(ttl_minutes)
+    with db.transaction(conn):
+        row = conn.execute(
+            "SELECT * FROM locks WHERE file_path = ?", (file_path,)
+        ).fetchone()
+        if row is None:
+            raise NotFound(f"no lock on {file_path}")
+        lock = Lock.from_row(row)
+        if lock.owner_agent_id != agent_id:
+            raise LockConflict(
+                f"{file_path} is locked by {lock.owner_agent_id}, not you"
+            )
+        conn.execute(
+            "UPDATE locks SET expires_at = ? WHERE file_path = ?",
+            (db.iso_in(ttl_minutes), file_path),
+        )
+    out = conn.execute("SELECT * FROM locks WHERE file_path = ?", (file_path,)).fetchone()
+    return Lock.from_row(out)
+
+
+def owned_locks(conn: sqlite3.Connection, agent_id: str) -> list[Lock]:
+    """Every lock row held by *agent_id*, expired ones included."""
+    rows = conn.execute(
+        "SELECT * FROM locks WHERE owner_agent_id = ? ORDER BY created_at",
+        (agent_id,),
+    ).fetchall()
+    return [Lock.from_row(r) for r in rows]
+
+
+def auto_renew_enabled() -> bool:
+    """Leases renew on edit unless ``AGENT_SYNC_LOCK_AUTO_RENEW`` is falsy."""
+    raw = (os.environ.get("AGENT_SYNC_LOCK_AUTO_RENEW") or "").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def touch_lease(conn: sqlite3.Connection, agent_id: str, file_path: str) -> bool:
+    """Keep a lock alive while its owner is actively editing the file.
+
+    Called by the ``PostToolUse`` hook after each edit. If *agent_id* holds a
+    still-valid lock on *file_path*, its expiry moves to at least the default TTL
+    from now; it is never shortened. Returns ``True`` when a lease was extended.
+    A lock that already expired is left alone: once it lapsed another agent may
+    legitimately have planned around it.
+    """
+    if not auto_renew_enabled():
+        return False
+    moment = db.now()
+    target = db.iso_in(db.default_lock_ttl(), _from=moment)
+    with db.transaction(conn):
+        cur = conn.execute(
+            """UPDATE locks SET expires_at = ?
+               WHERE file_path = ? AND owner_agent_id = ?
+                 AND expires_at > ? AND expires_at < ?""",
+            (target, file_path, agent_id, moment.isoformat(), target),
+        )
+    return cur.rowcount > 0
 
 
 def release_lock(

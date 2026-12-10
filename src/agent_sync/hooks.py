@@ -16,12 +16,25 @@ import json
 import os
 import sqlite3
 import sys
+from pathlib import Path
 from typing import TextIO
 
-from . import db, locks, messages, paths, render, tasks
-from .models import AGENT_IDLE, AGENT_OFFLINE, Task
+from . import db, locks, messages, paths, render, shellwrites, tasks
+from .models import AGENT_OFFLINE, Task
 
-FILE_EDIT_TOOLS = {"Edit", "Write", "MultiEdit"}
+# Tools whose ``tool_input`` names the file they change, and the key holding it.
+FILE_EDIT_TOOLS = {
+    "Edit": "file_path",
+    "Write": "file_path",
+    "MultiEdit": "file_path",
+    "NotebookEdit": "notebook_path",
+}
+# Shell tools whose command is scanned for write targets (best effort; see
+# :mod:`agent_sync.shellwrites`). The value says whether it is PowerShell.
+SHELL_TOOLS = {"Bash": False, "PowerShell": True}
+
+# PreToolUse/PostToolUse matcher covering every tool the hooks understand.
+HOOK_TOOL_MATCHER = "|".join([*FILE_EDIT_TOOLS, *SHELL_TOOLS])
 
 
 def read_hook_input(stream: TextIO | None = None) -> dict:
@@ -54,14 +67,49 @@ def _agent_id(payload: dict) -> str:
 
 
 def _edited_path(payload: dict) -> str | None:
-    """Return the file path an Edit/Write/MultiEdit event targets, if any."""
-    if payload.get("tool_name") not in FILE_EDIT_TOOLS:
+    """Return the file path an Edit/Write/MultiEdit/NotebookEdit event targets."""
+    key = FILE_EDIT_TOOLS.get(payload.get("tool_name"))
+    if key is None:
         return None
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         return None
-    path = tool_input.get("file_path")
+    path = tool_input.get(key)
     return path if isinstance(path, str) and path else None
+
+
+def _shell_paths(payload: dict) -> list[str]:
+    """Files a Bash/PowerShell command appears to write, as absolute-ish paths.
+
+    Relative targets are resolved against the hook's ``cwd`` (the directory the
+    shell runs in) rather than the repo root, so ``cd src && echo > a.py`` style
+    commands from a subdirectory still map to the right repo-relative key.
+    """
+    tool = payload.get("tool_name")
+    if tool not in SHELL_TOOLS:
+        return []
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return []
+    command = tool_input.get("command")
+    if not isinstance(command, str):
+        return []
+    targets = shellwrites.write_targets(command, powershell=SHELL_TOOLS[tool])
+    cwd = payload.get("cwd")
+    out: list[str] = []
+    for target in targets:
+        candidate = Path(target).expanduser()
+        if not candidate.is_absolute() and isinstance(cwd, str) and cwd:
+            candidate = Path(cwd) / candidate
+        out.append(str(candidate))
+    return out
+
+
+def _target_paths(payload: dict) -> list[str]:
+    """Every repo-relative path this tool call will write (possibly none)."""
+    direct = _edited_path(payload)
+    raw = [direct] if direct else _shell_paths(payload)
+    return [paths.normalize_repo_path(p) for p in raw]
 
 
 def _maybe_auto_claim(conn: sqlite3.Connection, agent_id: str) -> Task | None:
@@ -147,27 +195,35 @@ def hook_pre_tool_use(
     conn: sqlite3.Connection | None = None,
     err: TextIO | None = None,
 ) -> int:
-    """Block (exit 2) if the target file is locked by another active agent."""
+    """Block (exit 2) if a file this tool call writes is locked by another agent.
+
+    Covers the file-editing tools exactly and shell commands heuristically (see
+    :mod:`agent_sync.shellwrites`).
+    """
     err = err if err is not None else sys.stderr
-    path = _edited_path(payload)
-    if path is None:
-        return 0  # not a file-editing tool: nothing to check
     own = conn is None
     try:
+        targets = _target_paths(payload)
+        if not targets:
+            return 0  # nothing this hook can attribute to a file
         if conn is None:
             conn = db.connect()
         agent_id = _agent_id(payload)
-        norm = paths.normalize_repo_path(path)
-        lock = locks.active_lock_for(conn, norm)
-        if lock is not None and lock.owner_agent_id != agent_id:
+        via_shell = payload.get("tool_name") in SHELL_TOOLS
+        for norm in targets:
+            lock = locks.active_lock_for(conn, norm)
+            if lock is None or lock.owner_agent_id == agent_id:
+                continue
             owner = db.get_agent(conn, lock.owner_agent_id)
             owner_name = owner.name if owner else lock.owner_agent_id
             reason = f" ({lock.reason})" if lock.reason else ""
+            how = " This shell command writes to it." if via_shell else ""
             err.write(
                 f"[agent-sync] BLOCKED: {norm} is locked by {owner_name} "
-                f"[{lock.owner_agent_id}] until {lock.expires_at}{reason}.\n"
+                f"[{lock.owner_agent_id}] until {lock.expires_at}{reason}.{how}\n"
                 f"Coordinate via `agent-sync send --to {owner_name} "
-                f'--message "..."` or wait for the lock to expire.\n'
+                f'--message "..."`, wait with `agent-sync lock {norm} --wait`, '
+                f"or work on something else.\n"
             )
             return 2  # fail closed
         db.heartbeat(conn, agent_id)
@@ -182,16 +238,21 @@ def hook_pre_tool_use(
 def hook_post_tool_use(
     payload: dict, *, conn: sqlite3.Connection | None = None
 ) -> int:
-    """Log a successful edit/write into the activity feed; never blocks."""
+    """Record a successful write: activity feed, presence, and lease renewal.
+
+    Never blocks. For each file the call wrote, the agent's ``current_file`` is
+    updated and, if the agent holds a lock on it, the lock's lease is extended
+    (:func:`agent_sync.locks.touch_lease`) so a lock stays alive while its owner
+    keeps working on that file.
+    """
     own = conn is None
     try:
         if conn is None:
             conn = db.connect()
         agent_id = _agent_id(payload)
         tool = payload.get("tool_name")
-        path = _edited_path(payload)
-        if path is not None:
-            norm = paths.normalize_repo_path(path)
+        targets = _target_paths(payload)
+        for norm in targets:
             messages.log_activity(
                 conn,
                 agent_id,
@@ -200,7 +261,11 @@ def hook_post_tool_use(
                 tool_name=tool,
                 file_path=norm,
             )
-        db.heartbeat(conn, agent_id)
+            locks.touch_lease(conn, agent_id, norm)
+        if targets:
+            db.set_presence(conn, agent_id, current_file=targets[-1])
+        else:
+            db.heartbeat(conn, agent_id)
     except Exception:
         return 0
     finally:
@@ -310,7 +375,15 @@ def hook_stop(
 def hook_session_end(
     payload: dict, *, conn: sqlite3.Connection | None = None
 ) -> int:
-    """Mark the agent idle. Locks are left to expire unless auto-release is on."""
+    """Mark the agent offline. Locks are left to expire unless auto-release is on.
+
+    Every ``SessionEnd`` reason (``clear``, ``resume``, ``logout``,
+    ``prompt_input_exit``, ``other``) means this session id will not act again:
+    ``/clear`` and ``/resume`` continue under a *different* session id, i.e. a new
+    agent. Going offline immediately frees its locks and tasks for others (they
+    are only honoured while their owner is active), instead of making peers wait
+    out the stale timeout.
+    """
     own = conn is None
     try:
         if conn is None:
@@ -318,15 +391,10 @@ def hook_session_end(
         agent_id = _agent_id(payload)
         agent = db.get_agent(conn, agent_id)
         if agent is not None:
-            # SessionEnd may carry a reason like "clear"/"logout"; treat an
-            # explicit logout as offline, otherwise just idle.
-            reason = (payload.get("reason") or "").lower()
-            status = AGENT_OFFLINE if reason in {"logout", "exit"} else AGENT_IDLE
-            db.set_agent_status(conn, agent_id, status)
+            db.set_agent_status(conn, agent_id, AGENT_OFFLINE)
         if _truthy(os.environ.get("AGENT_SYNC_AUTO_RELEASE_LOCKS")):
-            for lock in locks.list_locks(conn, include_expired=True):
-                if lock.owner_agent_id == agent_id:
-                    locks.release_lock(conn, agent_id, lock.file_path, force=True)
+            for lock in locks.owned_locks(conn, agent_id):
+                locks.release_lock(conn, agent_id, lock.file_path, force=True)
     except Exception:
         return 0
     finally:

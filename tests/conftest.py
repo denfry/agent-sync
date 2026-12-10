@@ -15,6 +15,15 @@ import pytest
 from agent_sync import db
 
 
+@pytest.fixture(autouse=True)
+def _isolated_registry(tmp_path_factory, monkeypatch):
+    """Keep the cross-project registry out of the real home directory."""
+    monkeypatch.setenv("AGENT_SYNC_HOME", str(tmp_path_factory.mktemp("home")))
+    monkeypatch.delenv("AGENT_SYNC_GLOBAL", raising=False)
+    monkeypatch.delenv("AGENT_SYNC_LOCK_TTL_MINUTES", raising=False)
+    monkeypatch.delenv("AGENT_SYNC_LOCK_AUTO_RENEW", raising=False)
+
+
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     """Point agent-sync at an isolated temp repo and clear identity env vars."""

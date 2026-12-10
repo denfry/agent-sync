@@ -22,7 +22,7 @@ import json
 import re
 import sqlite3
 
-from . import db, git_utils, messages, tasks
+from . import db, git_utils, messages, registry, tasks
 from .models import (
     OPERATOR_ID,
     TASK_OPEN_STATUSES,
@@ -66,11 +66,36 @@ def _frame(body: str) -> str:
     return f"{CONTEXT_OPEN}\n{CONTEXT_NOTE}\n\n{body.rstrip()}\n{CONTEXT_CLOSE}\n"
 
 
+def _presence(agent: Agent) -> str:
+    """`` · editing `x` · 40% · note`` suffix for an agent, or ``""``."""
+    parts: list[str] = []
+    if agent.current_file:
+        parts.append(f"editing `{_safe(agent.current_file)}`")
+    if agent.progress is not None:
+        parts.append(f"{agent.progress}%")
+    if agent.note:
+        parts.append(_short(agent.note, 50))
+    return "".join(f" · {p}" for p in parts)
+
+
 def _agent_label(agent: Agent, *, current_id: str | None = None) -> str:
     live = db.effective_status(agent)
     you = " (you)" if agent.id == current_id else ""
     role = f" — {_safe(agent.role)}" if agent.role else ""
-    return f"{_safe(agent.name)}{you} [{live}]{role}"
+    return f"{_safe(agent.name)}{you} [{live}]{role}{_presence(agent)}"
+
+
+def _other_projects_summary() -> str | None:
+    """One line naming other projects with active agents, or ``None``."""
+    try:
+        projects = registry.list_projects()
+    except Exception:  # noqa: BLE001 - the registry is optional
+        return None
+    if not projects:
+        return None
+    return ", ".join(
+        f"{_safe(p.name)} ({p.active_count} active)" for p in projects
+    )
 
 
 def _short(text: str | None, width: int = 60) -> str:
@@ -125,6 +150,16 @@ def render_status(conn: sqlite3.Connection, current_agent_id: str) -> str:
     for agent in agents:
         lines.append(f"- {_agent_label(agent, current_id=current_agent_id)}")
     lines.append("")
+
+    others = _other_projects_summary()
+    if others:
+        lines.append("## Other projects (read-only)")
+        lines.append(f"- {others}")
+        lines.append(
+            "- they coordinate in their own databases; message them only when "
+            "the user asks (`agent-sync send --project NAME ...`)"
+        )
+        lines.append("")
 
     # Tasks -----------------------------------------------------------------
     all_tasks = tasks.list_tasks(conn)
@@ -261,6 +296,10 @@ def status_payload(conn: sqlite3.Connection, current_agent_id: str) -> dict:
                 "name": a.name,
                 "role": a.role,
                 "status": db.effective_status(a, at=moment),
+                "current_task_id": a.current_task_id,
+                "current_file": a.current_file,
+                "progress": a.progress,
+                "note": a.note,
             }
             for a in agents
         ],
@@ -268,7 +307,15 @@ def status_payload(conn: sqlite3.Connection, current_agent_id: str) -> dict:
         "open_task_count": len(open_tasks),
         "tasks": [task_payload(conn, t) for t in all_tasks],
         "unread": len(unread),
+        "other_projects": _other_projects_payload(),
     }
+
+
+def _other_projects_payload() -> list[dict]:
+    try:
+        return [p.as_dict() for p in registry.list_projects()]
+    except Exception:  # noqa: BLE001 - the registry is optional
+        return []
 
 
 def lock_payload(conn: sqlite3.Connection, lock) -> dict:
@@ -326,7 +373,8 @@ def render_compact(conn: sqlite3.Connection, current_agent_id: str) -> str:
     others = [a for a in active if a.id != current_agent_id]
     if others:
         names = ", ".join(
-            f"{_safe(a.name)}{f' ({_safe(a.role)})' if a.role else ''}" for a in others
+            f"{_safe(a.name)}{f' ({_safe(a.role)})' if a.role else ''}{_presence(a)}"
+            for a in others
         )
         lines.append(f"- other active: {names}")
 
@@ -355,6 +403,12 @@ def render_compact(conn: sqlite3.Connection, current_agent_id: str) -> str:
 
     if unread:
         lines.append(f"- you have {len(unread)} unread message(s): run `agent-sync inbox`")
+
+    elsewhere = _other_projects_summary()
+    if elsewhere:
+        lines.append(
+            f"- other projects (read-only; contact only if the user asks): {elsewhere}"
+        )
 
     if not others and not live_locks and not in_prog and not available:
         lines.append("- no other active agents, locks, or tasks to pick up")
