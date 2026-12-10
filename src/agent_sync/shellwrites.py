@@ -186,6 +186,8 @@ def _strip_heredocs(command: str) -> str:
     while i < len(lines):
         out.append(lines[i])
         i += 1
+        if "<<" not in out[-1]:
+            continue  # only a line containing << can open a heredoc
         tokens = _lex("\n".join(out), powershell=False)
         markers = _heredoc_markers(tokens)
         for word, dash in markers[consumed:]:
