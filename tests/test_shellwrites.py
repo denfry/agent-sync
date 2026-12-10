@@ -132,3 +132,31 @@ def test_parser_is_linear_with_an_unbalanced_quote():
     started = time.perf_counter()
     write_targets(command)
     assert time.perf_counter() - started < 2.0
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # An apostrophe in a heredoc body must not swallow the commands after it.
+        ("cat <<EOF\ndon't\nEOF\nrm locked.py", ["locked.py"]),
+        ("cd src && cat <<EOF\n'\nEOF\nrm x.py", ["src/x.py"]),
+        ("echo \"multi\nline\" > out.txt", ["out.txt"]),
+    ],
+)
+def test_quote_on_one_line_cannot_hide_another(command, expected):
+    assert write_targets(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("# don't\nRemove-Item locked.py", ["locked.py"]),
+        ("<# it's #> Remove-Item locked.py", ["locked.py"]),
+        ('"`"" ; Remove-Item locked.py', ["locked.py"]),  # backtick-escaped quote
+        ("'it''s' ; Remove-Item locked.py", ["locked.py"]),  # doubled quote
+        ("Set-Content -Path 'C:\\a b\\x.py' -Value 1", ["C:\\a b\\x.py"]),
+        ("Set-Content a.py 1 # Remove-Item b.py", ["a.py"]),  # comment is not a command
+    ],
+)
+def test_powershell_quoting_and_comments(command, expected):
+    assert write_targets(command, powershell=True) == expected

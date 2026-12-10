@@ -217,14 +217,80 @@ def _prepare_posix(command: str) -> str:
     return "".join(out)
 
 
+_PS_WORD_START = " \t\n;&|(){}"
+
+
+def _ps_string(body: str) -> str:
+    """A PowerShell string's text as one unambiguous double-quoted shlex word."""
+    return '"' + body.replace('"', "").replace("'", "") + '"'
+
+
+def _prepare_powershell(command: str) -> str:
+    """Rewrite PowerShell quoting and comments into what ``shlex`` reads the same way.
+
+    PowerShell escapes a quote by doubling it (``'it''s'``, or two double quotes inside a double-quoted string)
+    or with a backtick (``"`""``), and comments with ``#`` / ``<# ... #>``;
+    ``shlex`` knows none of these, and a mismatch could let a stray quote hide
+    a later command. Strings are re-emitted as plain double-quoted words (with
+    any quote characters inside dropped), comments are removed (newlines
+    kept), and a backtick outside quotes escapes the next character. Linear.
+    An unterminated string is left as is for the quote-closing retry.
+    """
+    out: list[str] = []
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        if ch in "'\"":
+            body: list[str] = []
+            j = i + 1
+            closed = False
+            while j < n:
+                c = command[j]
+                if ch == '"' and c == "`" and j + 1 < n:
+                    body.append(command[j + 1])
+                    j += 2
+                    continue
+                if c == ch:
+                    if j + 1 < n and command[j + 1] == ch:  # doubled quote
+                        body.append(c)
+                        j += 2
+                        continue
+                    closed = True
+                    break
+                body.append(c)
+                j += 1
+            if not closed:
+                out.append(command[i:])
+                break
+            out.append(_ps_string("".join(body)))
+            i = j + 1
+            continue
+        if command.startswith("<#", i):
+            end = command.find("#>", i + 2)
+            i = n if end < 0 else end + 2
+            out.append(" ")
+            continue
+        if ch == "#" and (i == 0 or command[i - 1] in _PS_WORD_START):
+            end = command.find("\n", i)
+            i = n if end < 0 else end  # keep the newline itself
+            continue
+        if ch == "`" and i + 1 < n:
+            nxt = command[i + 1]
+            out.append(" " if nxt == "\n" else nxt)  # backtick-newline continues the line
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _lex(command: str, *, powershell: bool) -> list[str]:
     """Tokenize with operators split out and quotes respected; [] if unparsable."""
-    if not powershell:
-        command = _prepare_posix(command)
+    command = _prepare_powershell(command) if powershell else _prepare_posix(command)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
-    lexer.commenters = ""  # POSIX comments are removed above; PowerShell's stay words
+    lexer.commenters = ""  # comments were removed above, keeping their newlines
     if powershell:
         lexer.escape = ""  # backslash is a path separator, not an escape
     try:
@@ -323,7 +389,30 @@ def write_targets(command: str, *, powershell: bool = False) -> list[str]:
     """
     if not command or not isinstance(command, str):
         return []
-    tokens = _lex(command, powershell=powershell)
+    # Two readings, united. The whole command keeps multi-line strings and cd
+    # state intact; the line-by-line reading makes sure a quote that the
+    # lexer thinks is open (an apostrophe in a heredoc body or a comment, a
+    # quoting rule it gets wrong) cannot hide a command on another line. The
+    # union can only add targets, so a wrong reading blocks, it never hides.
+    whole = _lex(command, powershell=powershell)
+    by_line: list[str] = []
+    for line in command.split("\n"):
+        by_line.extend(_lex(line, powershell=powershell))
+        by_line.append("\n")
+    found = _targets(whole, powershell=powershell) + _targets(by_line, powershell=powershell)
+    seen: set[str] = set()
+    unique: list[str] = []
+    for target in found:
+        target = target.strip()
+        if not _usable(target) or target in seen:
+            continue
+        seen.add(target)
+        unique.append(target)
+    return unique
+
+
+def _targets(tokens: list[str], *, powershell: bool) -> list[str]:
+    """Write targets in one token stream, with relative paths resolved past cd."""
     found: list[str] = []
     # Every directory the remaining commands might run in, relative to the
     # start ("" = the starting directory). A `cd` followed by `&&`, `;` or a
@@ -351,12 +440,4 @@ def write_targets(command: str, *, powershell: bool = False) -> list[str]:
                 continue
             for base in sorted(dirs):
                 found.append(f"{base.rstrip('/')}/{target}" if base else target)
-    seen: set[str] = set()
-    unique: list[str] = []
-    for target in found:
-        target = target.strip()
-        if not _usable(target) or target in seen:
-            continue
-        seen.add(target)
-        unique.append(target)
-    return unique
+    return found
