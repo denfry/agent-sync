@@ -179,16 +179,27 @@ def _strip_heredocs(command: str) -> str:
     quote), nothing is treated as a heredoc. An unterminated heredoc keeps the
     rest of the command. Both cases fail closed: more lines get checked.
     """
+    if len(command) > _MAX_HEREDOC_SCAN:
+        return command  # too large to scan cheaply: keep every line (fail closed)
     lines = command.split("\n")
     out: list[str] = []
     consumed = 0  # heredoc openers already handled
+    unbalanced = False  # the text kept so far did not lex (an open quote)
     i = 0
     while i < len(lines):
         out.append(lines[i])
         i += 1
-        if "<<" not in out[-1]:
-            continue  # only a line containing << can open a heredoc
-        tokens = _lex("\n".join(out), powershell=False)
+        # Re-lex when this line may open a heredoc, and on every line while a
+        # quote is open: an opener seen inside an unfinished command line only
+        # takes effect on the line where that command line ends, which may hold
+        # no << of its own.
+        if "<<" not in out[-1] and not unbalanced:
+            continue
+        tokens = _lex_strict("\n".join(out))
+        if tokens is None:
+            unbalanced = True
+            continue
+        unbalanced = False
         markers = _heredoc_markers(tokens)
         for word, dash in markers[consumed:]:
             consumed += 1
@@ -202,6 +213,21 @@ def _strip_heredocs(command: str) -> str:
                 return "\n".join(out + lines[i:])  # unterminated: keep the rest
             i = end + 1  # skip the body and its terminator
     return "\n".join(out)
+
+
+# Commands longer than this skip heredoc stripping entirely (kept as commands).
+_MAX_HEREDOC_SCAN = 200_000
+
+
+def _lex_strict(text: str) -> list[str] | None:
+    """Like :func:`_lex` for POSIX shells, but ``None`` when *text* does not lex."""
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|<>\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
 
 
 def _lex(command: str, *, powershell: bool) -> list[str]:

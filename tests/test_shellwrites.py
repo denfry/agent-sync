@@ -31,6 +31,11 @@ from agent_sync.shellwrites import write_targets
         ("cd src || rm x.py", ["x.py", "src/x.py"]),  # cd may have failed: check both
         ("cd src | true; rm x.py", ["x.py", "src/x.py"]),  # pipeline cd runs in a subshell
         ("echo \"\n<<EOF\"\nrm locked.py", ["locked.py"]),  # << inside a multi-line string
+        # Opener on a line with an open quote takes effect where the command line
+        # ends, not at a later unrelated <<: the body is line 2 only.
+        # bash: EOF body is empty (ends on line 3), X body is empty (line 5), so
+        # line 6 really runs. Deferring the EOF opener to line 4 would swallow it.
+        ("cat <<EOF '\n'\nEOF\necho hi <<X\nX\nrm locked.py\nEOF", ["locked.py"]),
         ("echo \"<<EOF\"\nrm locked.py", ["locked.py"]),  # quoted << is not a heredoc
         ("cat <<EOF\nrm a.py", ["a.py"]),  # unterminated heredoc: fail closed
         ("cd src && echo x > /abs/a.py", ["/abs/a.py"]),
@@ -100,3 +105,12 @@ def test_heredoc_target_itself_is_still_detected():
         "notes.md",
         "log.txt",
     ]
+
+
+def test_parser_stays_fast_on_long_commands():
+    import time
+
+    command = "\n".join(f"echo {i} > f{i}.txt" for i in range(2000))
+    started = time.perf_counter()
+    assert len(write_targets(command)) == 2000
+    assert time.perf_counter() - started < 2.0
