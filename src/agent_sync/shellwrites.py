@@ -252,6 +252,18 @@ def _ps_read_string(command: str, i: int) -> tuple[str, int] | None:
             j += 2
             continue
         if depth:
+            if command.startswith("<#", j):  # block comment inside the subexpression
+                end = command.find("#>", j + 2)
+                if end < 0:
+                    return None
+                j = end + 2
+                continue
+            if c == "#" and command[j - 1] in _PS_WORD_START:  # line comment
+                end = command.find("\n", j)
+                if end < 0:
+                    return None
+                j = end
+                continue
             if c in _PS_QUOTES:  # a nested string inside the subexpression
                 inner = _ps_read_string(command, j)
                 if inner is None:
@@ -449,8 +461,10 @@ def write_targets(command: str, *, powershell: bool = False) -> list[str]:
         # PowerShell strings have more rules than are modelled above; a third
         # reading with quotes ignored leaves no string to hide a command in.
         # Comments are kept as words there (blocking, not hiding).
+        # A cd seen only here may sit inside a string, so this reading never
+        # leaves the starting directory: it only adds possible directories.
         raw = _lex(_ps_quotes_ignored(command), powershell=True, prepare=False)
-        found += _targets(raw, powershell=True)
+        found += _targets(raw, powershell=True, narrow=False)
     seen: set[str] = set()
     unique: list[str] = []
     for target in found:
@@ -462,7 +476,7 @@ def write_targets(command: str, *, powershell: bool = False) -> list[str]:
     return unique
 
 
-def _targets(tokens: list[str], *, powershell: bool) -> list[str]:
+def _targets(tokens: list[str], *, powershell: bool, narrow: bool = True) -> list[str]:
     """Write targets in one token stream, with relative paths resolved past cd."""
     found: list[str] = []
     # Every directory the remaining commands might run in, relative to the
@@ -476,7 +490,7 @@ def _targets(tokens: list[str], *, powershell: bool) -> list[str]:
         if stripped:
             if stripped[0].lower() in _CD_COMMANDS:
                 moved = {d for d in (_next_dir(base, stripped) for base in dirs) if d is not None}
-                certain = sep in ("&&", ";", "\n") and len(moved) == len(dirs)
+                certain = narrow and sep in ("&&", ";", "\n") and len(moved) == len(dirs)
                 dirs = moved if certain else dirs | moved
                 continue
             if powershell:

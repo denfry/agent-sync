@@ -99,7 +99,8 @@ def test_commands_without_detectable_writes(command):
         ("echo x > out.txt", ["out.txt"]),
         ("Set-Content -Path src\\a.py -Value x", ["src\\a.py"]),
         ("Remove-Item C:\\proj\\a.py", ["C:\\proj\\a.py"]),
-        ("Set-Location sub; Set-Content a.py x", ["sub/a.py"]),
+        # The quotes-ignored reading also checks the start directory (fail closed).
+        ("Set-Location sub; Set-Content a.py x", ["sub/a.py", "a.py"]),
         ("Get-ChildItem", []),
         ("Get-Content a.txt", []),
     ],
@@ -161,6 +162,11 @@ def test_quote_on_one_line_cannot_hide_another(command, expected):
         ('"$(Get-Date "x")" ; Remove-Item locked.py', ["locked.py"]),  # subexpression
         ("\"a\u201d ; Remove-Item locked.py ; \"", ["locked.py"]),  # mixed quote kinds
         ("Set-Content \"it's.py\" 1", ["it's.py"]),  # quote kept inside the path
+        # A comment with a quote inside $( ) must not end the outer string early.
+        ('"$(# "\n)" ; Remove-Item "locked file.py"', ["locked file.py"]),
+        ('"$(<# " #>)" ; Remove-Item "locked file.py"', ["locked file.py"]),
+        # A cd inside a string cannot move where the real write is checked.
+        ("'x; cd elsewhere' ; Remove-Item locked.py", ["locked.py"]),
     ],
 )
 def test_powershell_quoting_and_comments(command, expected):
