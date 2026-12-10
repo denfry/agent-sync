@@ -45,6 +45,17 @@ def test_bash_relative_target_resolves_against_hook_cwd(
     assert hooks.hook_pre_tool_use(payload, conn=conn) == 2
 
 
+@pytest.mark.skipif(hooks.os.name != "nt", reason="MSYS paths only exist on Windows")
+def test_git_bash_drive_paths_are_understood(conn, repo, make_agent, monkeypatch):
+    make_agent("agent-a")
+    locks.acquire_lock(conn, "agent-a", "src/x.py")
+    monkeypatch.setenv("AGENT_SYNC_ID", "agent-b")
+    posix = repo.as_posix()  # e.g. C:/Users/.../repo
+    msys = f"/{posix[0].lower()}{posix[2:]}"
+    assert hooks.hook_pre_tool_use(_bash(f"echo hi > {msys}/src/x.py"), conn=conn) == 2
+    assert hooks.hook_pre_tool_use(_bash("echo hi > src/x.py", cwd=msys), conn=conn) == 2
+
+
 def test_powershell_set_content_is_blocked(conn, make_agent, monkeypatch):
     make_agent("agent-a")
     locks.acquire_lock(conn, "agent-a", "notes.md")

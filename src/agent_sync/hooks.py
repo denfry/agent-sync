@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -78,6 +79,24 @@ def _edited_path(payload: dict) -> str | None:
     return path if isinstance(path, str) and path else None
 
 
+_MSYS_DRIVE = re.compile(r"^/([a-zA-Z])(/|$)")
+
+
+def _native_path(path: str) -> str:
+    """Translate a Git Bash / MSYS path (``/d/proj/x``) to ``D:/proj/x`` on Windows.
+
+    Claude Code's Bash tool runs Git Bash on Windows, so commands (and sometimes
+    the working directory) use that spelling, which Windows Python would
+    otherwise read as a path on the current drive.
+    """
+    if os.name != "nt":
+        return path
+    match = _MSYS_DRIVE.match(path)
+    if not match:
+        return path
+    return f"{match.group(1).upper()}:/{path[match.end():]}"
+
+
 def _shell_paths(payload: dict) -> list[str]:
     """Files a Bash/PowerShell command appears to write, as absolute-ish paths.
 
@@ -96,9 +115,11 @@ def _shell_paths(payload: dict) -> list[str]:
         return []
     targets = shellwrites.write_targets(command, powershell=SHELL_TOOLS[tool])
     cwd = payload.get("cwd")
+    if isinstance(cwd, str):
+        cwd = _native_path(cwd)
     out: list[str] = []
     for target in targets:
-        candidate = Path(target).expanduser()
+        candidate = Path(_native_path(target)).expanduser()
         if not candidate.is_absolute() and isinstance(cwd, str) and cwd:
             candidate = Path(cwd) / candidate
         out.append(str(candidate))
