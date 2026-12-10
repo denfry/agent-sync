@@ -15,12 +15,14 @@ hook that cannot start fails *open* and silently stops protecting anything, so
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
 import sqlite3
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -107,12 +109,29 @@ def _is_junction(path: Path) -> bool:
 
 
 def base_command() -> list[str]:
-    """The argv prefix hooks and MCP should use to run agent-sync."""
+    """The argv prefix hooks and MCP should use to run agent-sync.
+
+    The bare ``agent-sync`` name is used only when the copy on ``PATH`` belongs to
+    this same environment. A version check is not enough: an older or
+    differently built install with the same version string would silently serve
+    the hooks. Fallback: this interpreter, by absolute path.
+    """
     exe = find_on_path()
-    if exe:
+    if exe and _same_environment(exe):
         return ["agent-sync"]
     # Forward slashes work for every shell Claude Code may run hooks with.
     return [Path(sys.executable).as_posix(), "-m", "agent_sync"]
+
+
+def _same_environment(exe: str) -> bool:
+    try:
+        exe_dir = Path(exe).resolve().parent
+        return exe_dir in {
+            Path(sys.executable).resolve().parent,
+            (Path(sys.prefix) / ("Scripts" if os.name == "nt" else "bin")).resolve(),
+        }
+    except OSError:
+        return False
 
 
 def _command_string(argv: list[str]) -> str:
@@ -162,9 +181,17 @@ def _load_json(path: Path) -> dict:
 def _write_json(path: Path, data: dict, root: Path) -> None:
     path = _safe_target(root, path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    # mkstemp creates a fresh, exclusively-owned file, so a pre-planted symlink
+    # at a predictable temp name can never be followed.
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def _strip_our_hooks(hooks: dict) -> None:
