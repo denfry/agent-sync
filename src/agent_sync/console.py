@@ -194,7 +194,16 @@ def format_status(conn: sqlite3.Connection, operator_id: str = OPERATOR_ID) -> s
     if agents:
         for a in agents:
             role = f" {sanitize_terminal(a.role)}" if a.role else ""
-            lines.append(f"  {sanitize_terminal(a.name)} [{db.effective_status(a, at=moment)}]{role}")
+            extra = ""
+            if a.current_file:
+                extra += f" · {sanitize_terminal(a.current_file)}"
+            if a.progress is not None:
+                extra += f" · {a.progress}%"
+            if a.note:
+                extra += f" · {sanitize_terminal(a.note)[:50]}"
+            lines.append(
+                f"  {sanitize_terminal(a.name)} [{db.effective_status(a, at=moment)}]{role}{extra}"
+            )
     else:
         lines.append("  (none)")
 

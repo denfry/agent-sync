@@ -37,7 +37,8 @@ from .models import (
 STALE_AFTER = timedelta(minutes=15)
 OFFLINE_AFTER = timedelta(minutes=120)
 
-# Default time-to-live for a file lock.
+# Default time-to-live for a file lock. Overridable per environment with
+# ``AGENT_SYNC_LOCK_TTL_MINUTES`` (read live by :func:`default_lock_ttl`).
 DEFAULT_LOCK_TTL_MINUTES = 60
 
 
@@ -65,6 +66,14 @@ def stale_after() -> timedelta:
 def offline_after() -> timedelta:
     """How long without a check-in before an agent is treated as offline."""
     return _minutes_env("AGENT_SYNC_OFFLINE_MINUTES", OFFLINE_AFTER)
+
+def default_lock_ttl() -> int:
+    """Lock lifetime in minutes used when a caller gives no explicit TTL."""
+    ttl = _minutes_env(
+        "AGENT_SYNC_LOCK_TTL_MINUTES", timedelta(minutes=DEFAULT_LOCK_TTL_MINUTES)
+    )
+    return int(ttl.total_seconds() // 60)
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agents (
@@ -169,6 +178,14 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # messages: optional threading parent and an explicit sender-visible ack.
     ("messages", "reply_to", "TEXT"),
     ("messages", "acked_at", "TEXT"),
+    # agents: richer presence (what the agent is touching and how far along).
+    ("agents", "current_file", "TEXT"),
+    ("agents", "progress", "INTEGER"),
+    ("agents", "note", "TEXT"),
+    # agents: when this agent was last mirrored into the cross-project registry.
+    ("agents", "published_at", "TEXT"),
+    # messages: set when the message was sent from another project.
+    ("messages", "origin_project", "TEXT"),
 )
 
 TABLE_NAMES = (
@@ -390,6 +407,7 @@ def ensure_agent(
         existing = conn.execute(
             "SELECT * FROM agents WHERE id = ?", (agent_id,)
         ).fetchone()
+        before = Agent.from_row(existing) if existing is not None else None
         if existing is None:
             conn.execute(
                 """INSERT INTO agents
@@ -421,6 +439,86 @@ def ensure_agent(
             )
     agent = get_agent(conn, agent_id)
     assert agent is not None  # just upserted
+    _publish_presence(conn, agent, before, existing)
+    return agent
+
+
+# Re-mirror an unchanged agent into the registry at most this often. Heartbeats
+# run on every tool call; the registry only needs minute-level freshness.
+REGISTRY_REFRESH = timedelta(seconds=60)
+
+
+def _publish_presence(
+    conn: sqlite3.Connection,
+    agent: Agent,
+    before: Agent | None,
+    before_row: sqlite3.Row | None,
+) -> None:
+    """Mirror this agent into the cross-project registry (best effort).
+
+    The registry only lets agents in *other* repositories see that this one
+    exists; it never carries locks or tasks. It is refreshed when the agent's
+    visible identity or status changes, otherwise at most once per
+    ``REGISTRY_REFRESH``. A failure here (read-only home, disk full) must not
+    break local coordination, so it is swallowed.
+    """
+    from . import registry
+
+    published = before_row["published_at"] if before_row is not None else None
+    unchanged = before is not None and (before.name, before.role, before.status) == (
+        agent.name,
+        agent.role,
+        agent.status,
+    )
+    if unchanged and published and now() - parse_iso(published) < REGISTRY_REFRESH:
+        return
+    try:
+        registry.publish(agent)
+    except Exception:  # noqa: BLE001 - presence mirroring is optional
+        pass
+    # Record the attempt even when it failed, so an unwritable registry costs
+    # one try per REGISTRY_REFRESH instead of one per hook call.
+    try:
+        conn.execute(
+            "UPDATE agents SET published_at = ? WHERE id = ?", (now_iso(), agent.id)
+        )
+    except sqlite3.Error:
+        pass
+
+
+def set_presence(
+    conn: sqlite3.Connection,
+    agent_id: str,
+    *,
+    current_file: str | None = None,
+    progress: int | None = None,
+    note: str | None = None,
+    clear: bool = False,
+) -> Agent:
+    """Update the richer presence fields of an agent (creating it if needed).
+
+    Only arguments that are not ``None`` are written; ``clear`` resets progress
+    and note (the current file is kept: it is factual, not a claim).
+    """
+    if progress is not None and not 0 <= progress <= 100:
+        raise ValueError("progress must be between 0 and 100")
+    ensure_agent(conn, agent_id)
+    with transaction(conn):
+        if clear:
+            conn.execute(
+                "UPDATE agents SET progress = NULL, note = NULL WHERE id = ?",
+                (agent_id,),
+            )
+        conn.execute(
+            """UPDATE agents
+               SET current_file = COALESCE(?, current_file),
+                   progress = COALESCE(?, progress),
+                   note = COALESCE(?, note)
+               WHERE id = ?""",
+            (current_file, progress, note, agent_id),
+        )
+    agent = get_agent(conn, agent_id)
+    assert agent is not None
     return agent
 
 
@@ -435,6 +533,11 @@ def set_agent_status(conn: sqlite3.Connection, agent_id: str, status: str) -> No
             "UPDATE agents SET status = ?, last_seen = ? WHERE id = ?",
             (status, now_iso(), agent_id),
         )
+    agent = get_agent(conn, agent_id)
+    if agent is not None:
+        # Status changes (offline on SessionEnd) must reach other projects now,
+        # not after the agent decays there.
+        _publish_presence(conn, agent, None, None)
 
 
 def set_current_task(
@@ -442,7 +545,10 @@ def set_current_task(
 ) -> None:
     with transaction(conn):
         conn.execute(
-            "UPDATE agents SET current_task_id = ?, last_seen = ? WHERE id = ?",
+            "UPDATE agents SET "
+            "progress = CASE WHEN current_task_id IS ?1 THEN progress END, "
+            "note = CASE WHEN current_task_id IS ?1 THEN note END, "
+            "current_task_id = ?1, last_seen = ?2 WHERE id = ?3",
             (task_id, now_iso(), agent_id),
         )
 

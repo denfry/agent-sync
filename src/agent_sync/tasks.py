@@ -236,7 +236,10 @@ def claim_task(
             (agent_id, TASK_IN_PROGRESS, moment.isoformat(), task.id),
         )
         conn.execute(
-            "UPDATE agents SET current_task_id = ?, last_seen = ? WHERE id = ?",
+            "UPDATE agents SET "
+            "progress = CASE WHEN current_task_id IS ?1 THEN progress END, "
+            "note = CASE WHEN current_task_id IS ?1 THEN note END, "
+            "current_task_id = ?1, last_seen = ?2 WHERE id = ?3",
             (task.id, moment.isoformat(), agent_id),
         )
     return get_task(conn, task.id)
@@ -295,7 +298,10 @@ def claim_next_task(
             (agent_id, TASK_IN_PROGRESS, moment.isoformat(), chosen.id),
         )
         conn.execute(
-            "UPDATE agents SET current_task_id = ?, last_seen = ? WHERE id = ?",
+            "UPDATE agents SET "
+            "progress = CASE WHEN current_task_id IS ?1 THEN progress END, "
+            "note = CASE WHEN current_task_id IS ?1 THEN note END, "
+            "current_task_id = ?1, last_seen = ?2 WHERE id = ?3",
             (chosen.id, moment.isoformat(), agent_id),
         )
         chosen_id = chosen.id
@@ -314,8 +320,8 @@ def complete_task(conn: sqlite3.Connection, agent_id: str, identifier: str) -> T
             (TASK_DONE, ts, ts, task.id),
         )
         conn.execute(
-            "UPDATE agents SET current_task_id = NULL, last_seen = ? "
-            "WHERE current_task_id = ?",
+            "UPDATE agents SET current_task_id = NULL, progress = NULL, note = NULL, "
+            "last_seen = ? WHERE current_task_id = ?",
             (ts, task.id),
         )
     return get_task(conn, task.id)

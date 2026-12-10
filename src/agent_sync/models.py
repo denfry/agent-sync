@@ -56,12 +56,16 @@ class Agent:
     current_task_id: str | None
     created_at: str
     last_seen: str
+    current_file: str | None = None
+    progress: int | None = None
+    note: str | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
     def from_row(cls, row: Row) -> Agent:
+        keys = row.keys()
         return cls(
             id=row["id"],
             name=row["name"],
@@ -72,6 +76,9 @@ class Agent:
             current_task_id=row["current_task_id"],
             created_at=row["created_at"],
             last_seen=row["last_seen"],
+            current_file=row["current_file"] if "current_file" in keys else None,
+            progress=row["progress"] if "progress" in keys else None,
+            note=row["note"] if "note" in keys else None,
         )
 
 
@@ -143,6 +150,12 @@ class Message:
     read_at: str | None
     reply_to: str | None = None
     acked_at: str | None = None
+    origin_project: str | None = None
+
+    @property
+    def is_foreign(self) -> bool:
+        """Sent by an agent in another project (via ``send --project``)."""
+        return bool(self.origin_project)
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -159,6 +172,7 @@ class Message:
             read_at=row["read_at"],
             reply_to=row["reply_to"] if "reply_to" in keys else None,
             acked_at=row["acked_at"] if "acked_at" in keys else None,
+            origin_project=row["origin_project"] if "origin_project" in keys else None,
         )
 
 

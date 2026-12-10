@@ -16,7 +16,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import __version__, db, hooks, locks, messages, paths, render, tasks
+from . import __version__, db, hooks, locks, messages, paths, registry, render, tasks
 from .errors import AgentSyncError, UsageError
 from .models import AGENT_ACTIVE, LOCK_FILE, LOCK_RESOURCE
 
@@ -61,6 +61,40 @@ def _resolve_lock_target(args: argparse.Namespace) -> tuple[str, str]:
     if getattr(args, "file", None):
         return paths.normalize_repo_path(args.file), LOCK_FILE
     raise UsageError("provide a FILE path or --resource KEY")
+
+
+def _positive_int(value: str) -> int:
+    """argparse type for a strictly positive integer (minutes, seconds)."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a whole number") from None
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return number
+
+
+def _percent(value: str) -> int:
+    try:
+        number = int(value.rstrip("%"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a percentage") from None
+    if not 0 <= number <= 100:
+        raise argparse.ArgumentTypeError("must be between 0 and 100")
+    return number
+
+
+def _add_ttl_arg(parser: argparse.ArgumentParser, what: str) -> None:
+    parser.add_argument(
+        "--ttl",
+        type=_positive_int,
+        default=None,
+        metavar="MINUTES",
+        help=(
+            f"{what} in minutes (default: AGENT_SYNC_LOCK_TTL_MINUTES or "
+            f"{db.DEFAULT_LOCK_TTL_MINUTES})"
+        ),
+    )
 
 
 def _add_wait_arg(parser: argparse.ArgumentParser) -> None:
@@ -335,6 +369,66 @@ def cmd_unlock(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_renew(args: argparse.Namespace) -> int:
+    conn = _open()
+    try:
+        agent_id = _acting_agent(conn)
+        if args.all:
+            if args.file or args.resource:
+                raise UsageError("use --all on its own, without a FILE or --resource")
+            keys = [lk.file_path for lk in locks.owned_locks(conn, agent_id)]
+            if not keys:
+                print("You hold no locks.")
+                return 0
+        else:
+            keys = [_resolve_lock_target(args)[0]]
+        for key in keys:
+            lock = locks.renew_lock(conn, agent_id, key, ttl_minutes=args.ttl)
+            print(f"Renewed `{lock.file_path}` until {lock.expires_at}")
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_progress(args: argparse.Namespace) -> int:
+    conn = _open()
+    try:
+        agent_id = _acting_agent(conn)
+        if args.percent is None and args.note is None and not args.clear:
+            raise UsageError("give a PERCENT, --note TEXT, or --clear")
+        agent = db.set_presence(
+            conn, agent_id, progress=args.percent, note=args.note, clear=args.clear
+        )
+        if agent.progress is None and not agent.note:
+            print("Progress cleared.")
+        else:
+            pct = f"{agent.progress}%" if agent.progress is not None else "-"
+            note = f" — {agent.note}" if agent.note else ""
+            print(f"Progress: {pct}{note}")
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_projects(args: argparse.Namespace) -> int:
+    if not registry.enabled():
+        print("Cross-project registry is disabled (AGENT_SYNC_GLOBAL=0).")
+        return 0
+    projects = registry.list_projects(include_inactive=args.all)
+    if args.json:
+        sys.stdout.write(render.render_json([p.as_dict() for p in projects]))
+        return 0
+    if not projects:
+        print("No other projects with active agents.")
+        return 0
+    sys.stdout.write(render.render_projects(projects))
+    print(
+        "\nRead-only view. To message one: "
+        "agent-sync send --project NAME --to AGENT --message \"...\""
+    )
+    return 0
+
+
 def cmd_append(args: argparse.Namespace) -> int:
     conn = _open()
     try:
@@ -346,7 +440,12 @@ def cmd_append(args: argparse.Namespace) -> int:
         if not args.no_newline and content and not content.endswith("\n"):
             content += "\n"
         reason = args.reason or "append"
-        if args.wait is not None:
+        # If we already hold this lock (e.g. a longer edit session), append under
+        # it and leave it in place; only a lock taken just for the append is
+        # released afterwards.
+        held = locks.active_lock_for(conn, norm)
+        already_mine = held is not None and held.owner_agent_id == agent_id
+        if not already_mine and args.wait is not None:
             locks.acquire_lock_blocking(
                 conn,
                 agent_id,
@@ -355,12 +454,13 @@ def cmd_append(args: argparse.Namespace) -> int:
                 ttl_minutes=args.ttl,
                 wait_seconds=args.wait,
             )
-        else:
+        elif not already_mine:
             locks.acquire_lock(conn, agent_id, norm, reason=reason, ttl_minutes=args.ttl)
         try:
             _append_to_file(target, content)
         finally:
-            locks.release_lock(conn, agent_id, norm)
+            if not already_mine:
+                locks.release_lock(conn, agent_id, norm)
         print(f"Appended {len(content)} char(s) to `{norm}`")
     finally:
         conn.close()
@@ -395,12 +495,26 @@ def cmd_send(args: argparse.Namespace) -> int:
     conn = _open()
     try:
         agent_id = _acting_agent(conn)
+        if args.project:
+            if args.reply_to:
+                raise UsageError("--reply-to cannot be combined with --project")
+            return _send_cross_project(conn, agent_id, args)
         msg = messages.send_message(
             conn, agent_id, args.to, args.message, reply_to=args.reply_to
         )
         print(f"Sent `{msg.id}` to {msg.recipient}")
     finally:
         conn.close()
+    return 0
+
+
+def _send_cross_project(
+    conn: sqlite3.Connection, agent_id: str, args: argparse.Namespace
+) -> int:
+    msg, project, label = registry.send_to_project(
+        conn, agent_id, args.project, args.to, args.message
+    )
+    print(f"Sent `{msg.id}` to {msg.recipient} in project {project.name} as {label}")
     return 0
 
 
@@ -514,6 +628,56 @@ def cmd_console(args: argparse.Namespace) -> int:
     from . import console
 
     return console.run(interval=args.interval, name=args.name)
+
+
+def _target_root(args: argparse.Namespace) -> Path:
+    return Path(args.target).resolve() if args.target else paths.repo_root()
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    from . import installer
+
+    root = _target_root(args)
+    for line in installer.install(
+        root,
+        hooks=not args.no_hooks,
+        local=args.local,
+        mcp=args.mcp,
+        gitignore=not args.no_gitignore,
+    ):
+        print(line)
+    print("\nDone. Restart open Claude Code sessions to pick up the hooks, then run "
+          "`agent-sync doctor` to verify.")
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    from . import installer
+
+    lines = installer.uninstall(_target_root(args), purge=args.purge)
+    print("\n".join(lines) if lines else "Nothing to remove.")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from . import installer
+
+    report = installer.doctor(_target_root(args))
+    if args.json:
+        sys.stdout.write(render.render_json([c.as_dict() for c in report.checks]))
+    else:
+        marks = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL"}
+        for check in report.checks:
+            print(f"[{marks[check.level]}] {check.name}: {check.detail}")
+            if check.fix and check.level != "ok":
+                print(f"       fix: {check.fix}")
+    return 1 if report.failed else 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from . import mcp_server
+
+    return mcp_server.main(root=args.root)
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
@@ -639,12 +803,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Lock an arbitrary named resource (e.g. db-migrations) instead of a file",
     )
     p_lock.add_argument("--reason", default=None, help="Why you are locking it")
-    p_lock.add_argument(
-        "--ttl",
-        type=int,
-        default=db.DEFAULT_LOCK_TTL_MINUTES,
-        help="Lock lifetime in minutes (default: 60)",
-    )
+    _add_ttl_arg(p_lock, "Lock lifetime")
     _add_wait_arg(p_lock)
     p_lock.set_defaults(func=cmd_lock)
 
@@ -657,6 +816,44 @@ def build_parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="Release even if you are not the owner"
     )
     p_unlock.set_defaults(func=cmd_unlock)
+
+    p_renew = sub.add_parser(
+        "renew", help="Extend a lock you hold (lease renewal); --all for every lock"
+    )
+    p_renew.add_argument("file", nargs="?", help="File path to renew")
+    p_renew.add_argument(
+        "--resource", default=None, metavar="KEY", help="Named resource to renew"
+    )
+    p_renew.add_argument(
+        "--all", action="store_true", help="Renew every lock you hold"
+    )
+    _add_ttl_arg(p_renew, "New lifetime from now")
+    p_renew.set_defaults(func=cmd_renew)
+
+    p_progress = sub.add_parser(
+        "progress", help="Report how far along your current work is (presence)"
+    )
+    p_progress.add_argument(
+        "percent", nargs="?", type=_percent, default=None, metavar="PERCENT",
+        help="0-100, e.g. 40 or 40%%",
+    )
+    p_progress.add_argument("--note", default=None, help="Short status note")
+    p_progress.add_argument(
+        "--clear", action="store_true", help="Clear progress and note"
+    )
+    p_progress.set_defaults(func=cmd_progress)
+
+    p_projects = sub.add_parser(
+        "projects",
+        help="List agents working in OTHER projects on this machine (read-only)",
+    )
+    p_projects.add_argument(
+        "--all", action="store_true", help="Include stale/offline agents"
+    )
+    p_projects.add_argument(
+        "--json", action="store_true", help="Machine-readable JSON output"
+    )
+    p_projects.set_defaults(func=cmd_projects)
 
     p_append = sub.add_parser(
         "append",
@@ -674,12 +871,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not ensure the appended text ends with a newline",
     )
     p_append.add_argument("--reason", default=None, help="Lock reason")
-    p_append.add_argument(
-        "--ttl",
-        type=int,
-        default=db.DEFAULT_LOCK_TTL_MINUTES,
-        help="Lock lifetime in minutes while appending (default: 60)",
-    )
+    _add_ttl_arg(p_append, "Lock lifetime while appending")
     _add_wait_arg(p_append)
     p_append.set_defaults(func=cmd_append)
 
@@ -697,6 +889,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--to", required=True, help="Recipient: agent id, name, role, or 'all'"
     )
     p_send.add_argument("--message", required=True, help="Message body")
+    p_send.add_argument(
+        "--project",
+        default=None,
+        metavar="NAME_OR_PATH",
+        help=(
+            "Deliver to agents in ANOTHER project (see `agent-sync projects`). "
+            "Only do this when the user asks for it."
+        ),
+    )
     p_send.add_argument(
         "--reply-to",
         default=None,
@@ -761,6 +962,48 @@ def build_parser() -> argparse.ArgumentParser:
         help="Display name for you, the operator (default: 'operator')",
     )
     p_console.set_defaults(func=cmd_console)
+
+    p_install = sub.add_parser(
+        "install",
+        help="Set up this repo: skill, hooks, .gitignore (idempotent, upgrades old installs)",
+    )
+    p_install.add_argument("--target", default=None, help="Repo root (default: detected)")
+    p_install.add_argument(
+        "--local",
+        action="store_true",
+        help="Write hooks to .claude/settings.local.json (just you) instead of settings.json",
+    )
+    p_install.add_argument("--no-hooks", action="store_true", help="Skip the hooks")
+    p_install.add_argument(
+        "--mcp", action="store_true", help="Also register the MCP server in .mcp.json"
+    )
+    p_install.add_argument(
+        "--no-gitignore", action="store_true", help="Do not touch .gitignore"
+    )
+    p_install.set_defaults(func=cmd_install)
+
+    p_uninstall = sub.add_parser(
+        "uninstall", help="Remove agent-sync hooks, MCP entry and skill from this repo"
+    )
+    p_uninstall.add_argument("--target", default=None, help="Repo root (default: detected)")
+    p_uninstall.add_argument(
+        "--purge", action="store_true", help="Also delete the coordination database"
+    )
+    p_uninstall.set_defaults(func=cmd_uninstall)
+
+    p_doctor = sub.add_parser("doctor", help="Diagnose the setup and suggest fixes")
+    p_doctor.add_argument("--target", default=None, help="Repo root (default: detected)")
+    p_doctor.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_mcp = sub.add_parser(
+        "mcp", help="Run the MCP server over stdio (for Cursor, Codex, Gemini, Claude...)"
+    )
+    p_mcp.add_argument(
+        "--root", default=None,
+        help="Repository root to coordinate (default: detected from the working directory)",
+    )
+    p_mcp.set_defaults(func=cmd_mcp)
 
     p_hook = sub.add_parser("hook", help="Run a Claude Code hook handler")
     p_hook.add_argument(

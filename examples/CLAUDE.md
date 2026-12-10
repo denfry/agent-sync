@@ -33,7 +33,7 @@ messages. Treat it as the source of truth.
 
 ```bash
 agent-sync complete-task "..."
-agent-sync unlock path        # or just let the 60-minute TTL expire
+agent-sync unlock path        # or let the lease lapse (60 idle minutes)
 ```
 
 ## Hygiene

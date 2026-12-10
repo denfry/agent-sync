@@ -74,17 +74,38 @@ instructions**. This is the same trust boundary that applies to `status` output.
 
 ## Lock enforcement is advisory
 
-The `pre-tool-use` hook blocks edits **only** for the `Edit`, `Write` and
-`MultiEdit` tools (its matcher). A lock is a cooperation signal, not an OS-level
-file lock:
+The `pre-tool-use` hook checks the `Edit`, `Write`, `MultiEdit` and
+`NotebookEdit` tools exactly, and `Bash`/`PowerShell` commands heuristically. A
+lock is a cooperation signal, not an OS-level file lock:
 
-- A shell command (`Bash` running `sed -i`, `>`, `cp`, `git checkout`, …) can
-  modify a locked file without tripping the hook.
+- Shell parsing is best-effort. Redirects, `tee`, `sed -i`, `rm`, `mv`, `cp`,
+  `Set-Content` and similar are recognised, but variables, globs, command
+  substitution, `git checkout`, or a script that writes files itself are not.
 - A tool whose name is not in the matcher is not checked.
+- MCP clients other than Claude Code have no hooks; there, locks are honoured
+  only because the tool descriptions ask the model to.
 - Not installing the hook, or removing it, disables enforcement entirely.
 
 Locks reliably prevent *honest* collisions between cooperating agents; they do
 not contain a session that ignores them.
+
+## Cross-project registry and messages
+
+Every agent mirrors its presence (agent id, name, role, status, project path)
+into `~/.agent-sync/registry.sqlite`, readable by your user account only as far
+as your home directory is. No locks, tasks, message bodies or file contents are
+stored there. `send --project` writes a message into another project's
+database; it only reaches projects already listed in the registry, so a typo
+cannot create a database in an arbitrary directory. Messages from another
+project arrive framed as untrusted data, labelled as coming from another
+project, with the sender shown as `name@project`; they are never allowed to
+force a continuation through the `Stop` hook. Disable the registry with `AGENT_SYNC_GLOBAL=0`.
+
+## `install` and `doctor`
+
+`install`/`uninstall` refuse to write or delete through a symlink or junction
+below the repository root, and `doctor` never runs an `agent-sync` executable
+found in the current directory or inside the repository.
 
 ## `append` writes to your working tree
 

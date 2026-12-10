@@ -16,14 +16,16 @@ stdlib-only Python CLI (`agent-sync`), a Claude Code **skill** (`/agent-sync`),
 and a set of Claude Code **hooks**, and the agent-agnostic CLI works from any
 tool.
 
-> **Works with:** Claude Code (skill + hooks today) · any other CLI agent or
-> shell via the `agent-sync` command · Python 3.10+ · macOS · Linux · Windows.
+> **Works with:** Claude Code (skill + hooks) · Cursor, Codex CLI, Gemini CLI and
+> any other MCP client (built-in MCP server) · any shell via the `agent-sync`
+> command · Python 3.10+ · macOS · Linux · Windows.
 
 ## Contents
 
 [Problem](#the-problem) · [Solution](#the-solution) · [Features](#features) ·
 [Install](#install) · [Quickstart](#quickstart) · [Example](#example-three-agents) ·
-[Commands](#commands) · [Hooks](#hook-setup) · [Storage](#data-storage) ·
+[Commands](#commands) · [Hooks](#hook-setup) · [MCP](#mcp-server) ·
+[Several projects](#several-projects-on-one-machine) · [Storage](#data-storage) ·
 [Safety](#safety-model) · [Limitations](#limitations) · [Roadmap](#roadmap) ·
 [Comparison](#comparison) · [FAQ](#faq) · [Contributing](#contributing)
 
@@ -68,12 +70,25 @@ acts as shared memory for every session, exposed through:
 
 ## Features
 
-- **File locks with TTL** — claim a file before editing; locks auto-expire
-  after 60 minutes so a crashed session never blocks others forever.
+- **File locks with leases** — claim a file before editing; the lease renews
+  itself while you keep editing that file and lapses after 60 idle minutes
+  (configurable), so a crashed session never blocks others forever.
+- **Enforcement that covers the shell too** — the `PreToolUse` hook blocks
+  `Edit`/`Write`/`MultiEdit`/`NotebookEdit` on a file someone else locked, and
+  also recognises the usual ways a `Bash` or `PowerShell` command writes files
+  (`>`, `tee`, `sed -i`, `rm`, `mv`, `Set-Content`...).
 - **Task board** — create / claim / complete / block tasks; a task owned by an
   active agent can't be stolen.
-- **Presence** — agents register and heartbeat; stale and offline agents decay
-  automatically and stop holding locks.
+- **Presence** — agents register and heartbeat; everyone sees which file each
+  agent is editing and how far along it is (`agent-sync progress 60`). Stale and
+  offline agents decay automatically and stop holding locks.
+- **Several projects, kept apart** — locks and tasks never leave their repo, but
+  agents see that other projects on the machine have agents working, and can
+  message them when you ask (`send --project`).
+- **MCP server** — `agent-sync mcp` exposes the same coordination as MCP tools,
+  so Cursor, Codex CLI, Gemini CLI and other MCP clients join in.
+- **One-command setup and a doctor** — `agent-sync install` sets a repo up (and
+  upgrades older installs); `agent-sync doctor` tells you what's wrong.
 - **Messaging that reaches busy agents** — send to an agent, a name, a role,
   or `all`. With the hooks installed, messages are **pushed into other sessions'
   context**: injected on every prompt (`UserPromptSubmit`), and a message aimed
@@ -94,32 +109,46 @@ acts as shared memory for every session, exposed through:
 ## Install
 
 ```bash
-pip install claude-agent-sync
-# …or the latest unreleased code straight from source:
-pip install "git+https://github.com/denfry/agent-sync"
-# …or from a clone of this repo (editable, for development):
-pip install -e .
-
-# Optional: the live operator console (`agent-sync console`) needs the TUI extra:
-pip install "claude-agent-sync[tui]"     # or: pip install -e ".[tui]"
+pipx install claude-agent-sync        # or: uv tool install claude-agent-sync
+                                      # or: pip install claude-agent-sync
+cd your-repo
+agent-sync install                    # skill + hooks + .gitignore entry
+agent-sync doctor                     # verify; prints a fix for anything wrong
 ```
 
-Then install the skill and hooks into a repository:
+`agent-sync install` copies the skill to `.claude/skills/agent-sync/`, merges the
+hooks into `.claude/settings.json` (keeping any hooks you already have), adds
+`.claude/coordination/` to `.gitignore` and creates the database. It's safe to
+re-run: entries from older agent-sync versions are upgraded in place. Options:
+
+| Flag | Effect |
+| --- | --- |
+| `--local` | Write hooks to `.claude/settings.local.json` (just you, not committed). |
+| `--mcp` | Also register the MCP server in `.mcp.json`. |
+| `--no-hooks` / `--no-gitignore` | Skip that part. |
+
+`agent-sync uninstall` removes the hooks, MCP entry and skill again (add
+`--purge` to delete the coordination data too). Restart open Claude Code sessions
+after installing so they pick up the hooks.
+
+A tool installer (pipx, uv) is the smoothest option because it puts
+`agent-sync` on `PATH` for every shell. If you install into a virtualenv
+instead, `install` writes hook commands that call that environment's Python by
+absolute path, so hooks keep working even when the venv isn't activated; the
+skill's shell commands still need `agent-sync` on `PATH` (`doctor` checks both).
+
+The optional live console needs one extra: `pip install "claude-agent-sync[tui]"`.
+
+<details>
+<summary>From a source checkout</summary>
 
 ```bash
-# from a clone of this project, run inside your target repo:
-python /path/to/agent-sync/skills/agent-sync/scripts/install.py --write-settings
-```
-
-Or, working straight from a checkout without installing the package:
-
-```bash
+pip install -e ".[dev]"                     # editable install with test tools
+agent-sync install --target /path/to/repo
+# or, without installing the package at all:
 python scripts/install-local.py --write-settings
 ```
-
-This copies the skill into `<repo>/.claude/skills/agent-sync/`, creates
-`<repo>/.claude/coordination/`, and (with `--write-settings`) merges the hooks
-into `<repo>/.claude/settings.json`.
+</details>
 
 ## Quickstart
 
@@ -232,11 +261,15 @@ edit (locks); there is no mid-tool-call interrupt — see [Limitations](#limitat
 | `agent-sync complete-task T` | Mark a task done (reports any dependents it unblocks). |
 | `agent-sync block-task T --reason R` | Mark a task blocked. |
 | `agent-sync lock FILE [--reason R] [--ttl MIN] [--wait[=SEC]]` | Lock a file (default TTL 60 min; `--wait` blocks until free). |
+| `agent-sync renew FILE \| --resource KEY \| --all [--ttl MIN]` | Extend locks you hold (edits renew them automatically). |
 | `agent-sync lock --resource KEY [...]` | Lock an arbitrary named resource instead of a file path. |
 | `agent-sync unlock FILE \| --resource KEY [--force]` | Release a lock (owner only, unless `--force`). |
 | `agent-sync append FILE [--content T] [--wait[=SEC]] [--no-newline]` | Atomically append to a shared file under a lock (body from `--content` or stdin). |
 | `agent-sync locks [--all] [--json]` | List live locks (`--all` includes expired). |
 | `agent-sync send --to R --message M [--reply-to ID]` | Send to an id, name, role, or `all` (optionally threaded). |
+| `agent-sync send --project P --to R --message M` | Send to agents in **another** project on this machine (only when the user asks). |
+| `agent-sync projects [--all] [--json]` | List agents working in other projects (read-only). |
+| `agent-sync progress [PERCENT] [--note T] [--clear]` | Report how far along your current work is. |
 | `agent-sync inbox [--all] [--json]` | Show unread (or all) messages addressed to you. |
 | `agent-sync read-message ID` | Show a message and mark it read. |
 | `agent-sync ack ID` | Acknowledge a message so its sender knows it was handled. |
@@ -244,24 +277,28 @@ edit (locks); there is no mid-tool-call interrupt — see [Limitations](#limitat
 | `agent-sync log "message" [--type T] [--file P]` | Append an activity entry (message is positional; `--message` still accepted). |
 | `agent-sync gc` | Re-status stale agents and drop expired locks (also runs automatically on `SessionStart`). |
 | `agent-sync console [--interval S] [--name N]` | Live operator console: stream activity and steer agents (needs the `tui` extra). |
+| `agent-sync install [--local] [--mcp] [--target DIR]` | Set a repo up: skill, hooks, `.gitignore`, optional MCP entry. |
+| `agent-sync uninstall [--purge]` | Remove what `install` added (`--purge` also deletes the data). |
+| `agent-sync doctor [--json]` | Check the setup and print fixes. |
+| `agent-sync mcp [--root DIR]` | Run the MCP server over stdio. |
 | `agent-sync hook {session-start,user-prompt-submit,pre-tool-use,post-tool-use,stop,session-end}` | Hook entry points (read JSON from stdin). |
 
 Run `agent-sync --help` or `agent-sync <command> --help` for details.
 
 ## Hook setup
 
-Merge the `hooks` block from [`examples/settings.json`](examples/settings.json)
-into your repo's `.claude/settings.json` (or run an installer with
-`--write-settings`):
+`agent-sync install` writes these for you. To do it by hand, merge the `hooks`
+block from [`examples/settings.json`](examples/settings.json) into your repo's
+`.claude/settings.json`:
 
 | Event | Matcher | Behaviour |
 | --- | --- | --- |
 | `SessionStart` | (all) | Garbage-collect stale agents/expired locks; register/heartbeat the agent; inject compact status into context. With `AGENT_SYNC_AUTO_CLAIM=1`, also hand a free agent its next task (`claim-next`). |
 | `UserPromptSubmit` | (all) | Push any undelivered messages (directed + broadcast) into context for this turn. |
-| `PreToolUse` | `Edit\|Write\|MultiEdit` | **Block (exit 2)** if the target file is locked by another active agent. |
-| `PostToolUse` | `Edit\|Write\|MultiEdit` | Log the successful edit to the activity feed. |
+| `PreToolUse` | `Edit\|Write\|MultiEdit\|NotebookEdit\|Bash\|PowerShell` | **Block (exit 2)** if a file the call writes is locked by another active agent. Shell commands are parsed best-effort. |
+| `PostToolUse` | same | Log the write, set the agent's current file, renew its lease on that file. |
 | `Stop` | (all) | **Block turn-end** (`decision: block`) while a message addressed to *this* agent is still undelivered, so it reacts before stopping. |
-| `SessionEnd` | (all) | Mark the agent idle (locks are left to expire by default; set `AGENT_SYNC_AUTO_RELEASE_LOCKS=1` to release them immediately). |
+| `SessionEnd` | (all) | Mark the agent offline, which frees its locks and tasks for others right away (rows are kept unless `AGENT_SYNC_AUTO_RELEASE_LOCKS=1`). |
 
 If `agent-sync` isn't on `PATH`, use
 [`examples/settings.skill-path.json`](examples/settings.skill-path.json), which
@@ -288,6 +325,69 @@ environment variables where the hooks run (for example an `"env"` block in
   120). Lower them for short-lived sessions, raise them for long quiet ones.
 - `AGENT_SYNC_ROOT` — force the coordination root directory (otherwise the repo
   root is auto-discovered).
+- `AGENT_SYNC_LOCK_TTL_MINUTES` — default lock lifetime (60).
+- `AGENT_SYNC_LOCK_AUTO_RENEW=0` — stop edits from renewing your lock leases.
+- `AGENT_SYNC_GLOBAL=0` — turn off the cross-project registry (no other projects
+  are shown and nothing is published). `AGENT_SYNC_HOME` moves it (default
+  `~/.agent-sync`).
+
+## MCP server
+
+`agent-sync mcp` runs a Model Context Protocol server over stdio, built on the
+standard library like the rest of the tool. It exposes `status`, `register`,
+`list_tasks`, `create_task`, `claim_task`, `claim_next`, `complete_task`,
+`block_task`, `lock` (with an optional bounded wait), `unlock`, `renew`,
+`list_locks`, `send`, `inbox`, `read_message`, `ack`, `decision`, `progress`,
+`list_projects` and `heartbeat`, plus `agent-sync://status` resources.
+
+Register it with your client; the command is the same everywhere:
+
+```jsonc
+// Claude Code: .mcp.json (or `agent-sync install --mcp`)
+// Cursor: .cursor/mcp.json  ·  Gemini CLI: .gemini/settings.json
+{ "mcpServers": { "agent-sync": { "command": "agent-sync", "args": ["mcp"] } } }
+```
+
+```toml
+# Codex CLI: ~/.codex/config.toml
+[mcp_servers.agent-sync]
+command = "agent-sync"
+args = ["mcp"]
+```
+
+The server coordinates the repository it is started in. If your client starts
+MCP servers somewhere else, add `"--root", "/path/to/repo"` to the args.
+
+Each server process is one agent (`AGENT_SYNC_ID` or the Claude Code session id
+when present), and it goes offline when the client disconnects. Only Claude Code
+has hooks, so in other clients locks are respected because the tools tell the
+model to, not because an edit gets blocked. Mixing clients in one repo works:
+a lock taken from Cursor still blocks Claude Code's edits.
+
+## Several projects on one machine
+
+Run two agents in each of three repos and you get three separate coordination
+databases: an agent only locks, claims and messages inside its own repo. On top
+of that, each agent mirrors its presence (name, role, status, project) into a
+small per-user registry, `~/.agent-sync/registry.sqlite`. So in `status`:
+
+```text
+- other projects (read-only; contact only if the user asks): shop-api (2 active), blog (2 active)
+```
+
+`agent-sync projects` lists those agents. When you want two projects to talk
+("tell the shop-api agents the new schema is live"), the agent sends a message
+into the other project:
+
+```bash
+agent-sync send --project shop-api --to backend --message "schema v3 is live"
+```
+
+It lands in `shop-api`'s own database and is pushed to its agents by their hooks,
+with the sender shown as `frontend@web` and the message marked as coming from
+another project. Such a message never blocks an agent's turn-end the way a
+local directed message does. Nothing else crosses over: no locks, tasks or files. The skill tells agents to do this only on your request. Set
+`AGENT_SYNC_GLOBAL=0` to switch the registry off.
 
 ## Data storage
 
@@ -306,10 +406,13 @@ repo, created automatically on first use. Tables:
 - `decisions` — recorded decisions.
 - `activity` — an append-only audit log of edits and events.
 
+Outside the repo there is one more file, the cross-project presence registry
+(`~/.agent-sync/registry.sqlite`, see [above](#several-projects-on-one-machine)).
+
 SQLite runs in WAL mode with a busy timeout, and every write uses a short
 `BEGIN IMMEDIATE` transaction, so several Claude Code processes can hit the same
-database concurrently. Add `.claude/coordination/` to your `.gitignore`
-(this project's `.gitignore` already does).
+database concurrently. `agent-sync install` adds `.claude/coordination/` to
+your `.gitignore`.
 
 ## Safety model
 
@@ -332,9 +435,16 @@ database concurrently. Add `.claude/coordination/` to your `.gitignore`
 
 ## Limitations
 
-- Coordination is **advisory**. The `PreToolUse` hook enforces locks for
-  `Edit`/`Write`/`MultiEdit`, but a shell command (`sed`, `>`) can still bypass
-  it. Locks are a cooperation tool, not OS-level file locking.
+- Coordination is **advisory**. The `PreToolUse` hook enforces locks for the
+  file-editing tools and recognises common shell writes, but it can't see
+  through variables, globs, `cd` into another directory mid-command, or a script
+  that writes files itself (`python gen.py`). Locks are a cooperation tool, not
+  OS-level file locking.
+- In MCP clients other than Claude Code nothing intercepts edits, so locks
+  depend on the model following the tool instructions.
+- The MCP server keeps the session id it started with. After `/clear` in Claude
+  Code, hooks see a new session id, so an MCP-held lock would then belong to
+  "someone else". Use the skill/CLI in Claude Code, or set `AGENT_SYNC_ID`.
 - Identity is auto-detected per Claude Code session: it's `AGENT_SYNC_ID` if set,
   else a hash of the session id (from a hook payload or the
   `CLAUDE_CODE_SESSION_ID` env var Claude Code exports into every shell), else a
@@ -342,7 +452,8 @@ database concurrently. Add `.claude/coordination/` to your `.gitignore`
   id, they resolve to the same agent — so you never get blocked from editing a
   file *you* locked. Outside Claude Code with none of those set, all sessions in
   a repo share the local id and look like one agent.
-- Single-repo scope. There's no cross-repo or cross-machine coordination.
+- One machine. Projects on the same machine can see and message each other;
+  there is no cross-machine coordination.
 - Messaging is **pushed** by the `UserPromptSubmit`/`Stop` hooks (so a message
   lands in another agent's context at its next prompt or turn-end), but it is not
   a real-time bus: there's no mid-tool-call interrupt, and locks/tasks/presence
@@ -351,13 +462,14 @@ database concurrently. Add `.claude/coordination/` to your `.gitignore`
 
 ## Roadmap
 
-- [ ] An MCP server exposing the same state as tools/resources (no hooks needed).
-- [ ] First-class adapters for other CLI agents (Cursor, Codex CLI, Gemini CLI).
-- [ ] Richer presence (per-agent current file, progress %).
-- [ ] Optional auto-release of locks on `SessionEnd`.
-- [x] A live console for watching and steering agents — shipped as
-  [`agent-sync console`](#live-console).
-- [ ] Lock leases with renewal and configurable policies.
+- [x] An MCP server exposing the same state as tools/resources — [`agent-sync mcp`](#mcp-server).
+- [x] Richer presence (per-agent current file, progress %).
+- [x] Auto-release of locks on `SessionEnd` (agents go offline; optional row cleanup).
+- [x] A live console for watching and steering agents — [`agent-sync console`](#live-console).
+- [x] Lock leases with renewal and configurable policies.
+- [x] Awareness of agents in other projects on the same machine.
+- [ ] Hook adapters for other agents that grow a hook API (today they use MCP).
+- [ ] Cross-machine coordination (shared database over the network).
 
 ## Comparison
 
@@ -367,7 +479,7 @@ database concurrently. Add `.claude/coordination/` to your `.gitignore`
 | **Human relays chat** | In your head | No | None | 2 windows, low traffic |
 | **Git worktrees** | No (isolated trees) | Avoids conflicts by isolation | Medium | Big independent features |
 | **agent-sync** | Yes (SQLite) | Yes (PreToolUse hook) | One install | Several agents, one repo |
-| **Future MCP version** | Yes | Yes (tool-mediated) | MCP config | Same, server-mediated |
+| **agent-sync via MCP** | Yes (SQLite) | Cooperative (tool instructions) | MCP config | Cursor, Codex, Gemini and other MCP clients |
 
 `agent-sync` composes with git worktrees: use worktrees to isolate big
 features and `agent-sync` to lock the shared/generated files they still touch.
@@ -385,11 +497,15 @@ gets a clear conflict error.
 owned by stale/offline agents are ignored immediately. Run `agent-sync gc` to
 clean up now.
 
-**Does this work with agents other than Claude Code?** Yes. The `agent-sync` CLI
-works anywhere Python runs, so any CLI agent or shell can read and update the
-shared state. The bundled skill and hooks are Claude Code-specific today (other
-agents are on the [roadmap](#roadmap)), but the coordination database isn't tied
-to any one tool.
+**Does this work with agents other than Claude Code?** Yes. Point any MCP client
+at `agent-sync mcp` (see [MCP server](#mcp-server)), or call the CLI from any
+shell. The hooks that hard-block edits are Claude Code-specific; everything else
+is shared, so a Cursor agent and a Claude Code agent coordinate through the same
+database.
+
+**Something isn't working.** Run `agent-sync doctor`. It checks the database,
+your identity, that every hook is configured and can actually start, that the
+hook matcher covers shell tools, and that the skill is current.
 
 **Will the hook block my own edits?** No — you can always edit files *you* have
 locked. It only blocks edits to files locked by *other active* agents.

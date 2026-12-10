@@ -8,13 +8,13 @@ build-backend = "setuptools.build_meta"
 # `claude-agent-sync` (trusted publishing is configured for it; see CONTRIBUTING.md).
 name = "claude-agent-sync"
 version = "0.4.0"
-description = "Coordinate multiple AI coding-agent sessions in one repo: file locks, task board, presence, and messaging over shared SQLite. Claude Code skill + hooks included."
+description = "Coordinate multiple AI coding-agent sessions in one repo: file locks, task board, presence, and messaging over shared SQLite. Claude Code skill + hooks and an MCP server included."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "agent-sync contributors" }]
 keywords = [
-    "claude", "claude-code", "ai-agents", "agents", "multi-agent", "agentic",
+    "claude", "claude-code", "mcp", "model-context-protocol", "ai-agents", "agents", "multi-agent", "agentic",
     "coordination", "file-locking", "concurrency", "cli", "sqlite", "hooks",
     "cursor", "codex", "developer-tools",
 ]
@@ -58,6 +58,12 @@ package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+# The Claude Code skill ships inside the package so `agent-sync install` works
+# from a plain `pip install`. Keep it identical to skills/agent-sync/SKILL.md
+# (enforced by tests/test_installer.py).
+agent_sync = ["skill/SKILL.md", "py.typed"]
 
 [tool.pytest.ini_options]
 minversion = "7.0"
