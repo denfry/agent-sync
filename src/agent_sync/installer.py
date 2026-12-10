@@ -52,9 +52,63 @@ def _quote(path: str) -> str:
     return f'"{path}"' if any(c in path for c in ' ()&') else path
 
 
+def find_on_path(name: str = "agent-sync", *, exclude: Path | None = None) -> str | None:
+    """Locate *name* on ``PATH`` without ever matching the current directory.
+
+    ``shutil.which`` on Windows also searches the cwd, so a repository could ship
+    its own ``agent-sync.exe`` and have ``doctor`` execute it. Relative and
+    empty ``PATH`` entries, the cwd and anything inside *exclude* (the repo being
+    set up) are skipped.
+    """
+    cwd = Path.cwd().resolve()
+    blocked = [cwd] + ([exclude.resolve()] if exclude is not None else [])
+    exts = [""]
+    if os.name == "nt":
+        exts = [e.lower() for e in os.environ.get("PATHEXT", ".EXE;.BAT;.CMD").split(";") if e]
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        try:
+            directory = Path(entry).resolve()
+        except OSError:
+            continue
+        if any(directory == b or b in directory.parents for b in blocked):
+            continue
+        for ext in exts:
+            candidate = directory / f"{name}{ext}"
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return None
+
+
+def _safe_target(root: Path, path: Path) -> Path:
+    """Return *path* if writing/deleting it cannot escape *root* via symlinks.
+
+    Every component from *root* down to *path* must be a real directory/file
+    (not a symlink or junction), so a hostile repository cannot redirect
+    ``install``/``uninstall`` to files elsewhere on the machine.
+    """
+    root = root.resolve()
+    try:
+        relative = path.relative_to(root) if path.is_absolute() else path
+    except ValueError:
+        raise UsageError(f"refusing to touch {path}: outside {root}") from None
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink() or (os.name == "nt" and _is_junction(current)):
+            raise UsageError(f"refusing to follow symlink {current}")
+    return current
+
+
+def _is_junction(path: Path) -> bool:
+    is_junction = getattr(os.path, "isjunction", None)  # Python 3.12+
+    return bool(is_junction and is_junction(path))
+
+
 def base_command() -> list[str]:
     """The argv prefix hooks and MCP should use to run agent-sync."""
-    exe = shutil.which("agent-sync")
+    exe = find_on_path()
     if exe:
         return ["agent-sync"]
     # Forward slashes work for every shell Claude Code may run hooks with.
@@ -81,7 +135,7 @@ def skill_path(root: Path) -> Path:
 
 
 def install_skill(root: Path) -> Path:
-    dest = skill_path(root)
+    dest = _safe_target(root, skill_path(root))
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(bundled_skill_text(), encoding="utf-8")
     return dest
@@ -105,7 +159,8 @@ def _load_json(path: Path) -> dict:
     return data
 
 
-def _write_json(path: Path, data: dict) -> None:
+def _write_json(path: Path, data: dict, root: Path) -> None:
+    path = _safe_target(root, path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -182,7 +237,7 @@ def merge_mcp(config: dict, prefix: list[str] | None = None) -> dict:
 # --- .gitignore ----------------------------------------------------------------
 def ensure_gitignore(root: Path) -> bool:
     """Add the coordination dir to ``.gitignore``. Returns True if it changed."""
-    path = root / ".gitignore"
+    path = _safe_target(root, root / ".gitignore")
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     wanted = {GITIGNORE_LINE, GITIGNORE_LINE.rstrip("/"), "/" + GITIGNORE_LINE}
     if any(line.strip() in wanted for line in text.splitlines()):
@@ -207,18 +262,18 @@ def install(
     """Set up *root*; returns human-readable lines describing what was done."""
     done: list[str] = []
     done.append(f"skill      -> {install_skill(root)}")
-    db_file = root / ".claude" / paths.COORD_DIRNAME / paths.DB_FILENAME
+    db_file = _safe_target(root, root / ".claude" / paths.COORD_DIRNAME / paths.DB_FILENAME)
     db.connect(db_file).close()  # creates the directory, file and schema
     done.append(f"database   -> {db_file}")
     if gitignore and ensure_gitignore(root):
         done.append(f"gitignore  -> added {GITIGNORE_LINE}")
     if hooks:
         target = settings_file(root, local=local)
-        _write_json(target, merge_hooks(_load_json(target)))
+        _write_json(target, merge_hooks(_load_json(target)), root)
         done.append(f"hooks      -> {target}  (command: {hook_command('<event>')})")
     if mcp:
         target = mcp_file(root)
-        _write_json(target, merge_mcp(_load_json(target)))
+        _write_json(target, merge_mcp(_load_json(target)), root)
         done.append(f"mcp server -> {target}")
     return done
 
@@ -231,7 +286,7 @@ def uninstall(root: Path, *, purge: bool = False) -> list[str]:
             before = _load_json(target)
             after = remove_hooks(json.loads(json.dumps(before)))
             if after != before:
-                _write_json(target, after)
+                _write_json(target, after, root)
                 done.append(f"removed hooks from {target}")
     target = mcp_file(root)
     if target.exists():
@@ -239,13 +294,13 @@ def uninstall(root: Path, *, purge: bool = False) -> list[str]:
         servers = config.get("mcpServers")
         if isinstance(servers, dict) and MCP_SERVER_NAME in servers:
             del servers[MCP_SERVER_NAME]
-            _write_json(target, config)
+            _write_json(target, config, root)
             done.append(f"removed MCP server from {target}")
-    skill_dir = skill_path(root).parent
+    skill_dir = _safe_target(root, skill_path(root).parent)
     if skill_dir.exists():
         shutil.rmtree(skill_dir)
         done.append(f"removed skill {skill_dir}")
-    coord = root / ".claude" / paths.COORD_DIRNAME
+    coord = _safe_target(root, root / ".claude" / paths.COORD_DIRNAME)
     if purge and coord.exists():
         shutil.rmtree(coord)
         done.append(f"deleted coordination data {coord}")
@@ -325,7 +380,7 @@ def _command_runs(command: str) -> bool:
     program = match.group(1) or match.group(2)
     if os.path.isabs(program):
         return Path(program).exists()
-    return shutil.which(program) is not None
+    return find_on_path(program) is not None
 
 
 def _version_of(executable: str) -> str | None:
@@ -422,7 +477,7 @@ def doctor(root: Path) -> Report:
                    "run `agent-sync install` to update it")
     else:
         report.add("skill", OK, str(installed))
-    on_path = shutil.which("agent-sync")
+    on_path = find_on_path(exclude=root)
     if on_path is None:
         report.add(
             "PATH", WARN,

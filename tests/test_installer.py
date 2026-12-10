@@ -155,6 +155,26 @@ def test_doctor_flags_unstartable_hook_and_narrow_matcher(target, capsys):
 
 
 def test_hook_command_falls_back_to_interpreter(monkeypatch):
-    monkeypatch.setattr(installer.shutil, "which", lambda name: None)
+    monkeypatch.setattr(installer, "find_on_path", lambda *a, **k: None)
     command = installer.hook_command("stop")
     assert "-m agent_sync hook stop" in command
+
+
+def test_find_on_path_ignores_cwd_and_repo(target, monkeypatch):
+    fake = target / ("agent-sync.exe" if installer.os.name == "nt" else "agent-sync")
+    fake.write_text("x")
+    fake.chmod(0o755)
+    monkeypatch.chdir(target)
+    monkeypatch.setenv("PATH", f"{target}{installer.os.pathsep}.")
+    assert installer.find_on_path(exclude=target) is None
+
+
+def test_install_refuses_symlinked_skill_dir(target, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside")
+    (target / ".claude").mkdir()
+    try:
+        (target / ".claude" / "skills").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not permitted on this system")
+    assert cli.main(["install", "--target", str(target)]) != 0
+    assert list(outside.iterdir()) == []
