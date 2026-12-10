@@ -159,14 +159,8 @@ _CD_COMMANDS = {"cd", "pushd", "popd", "chdir", "set-location", "sl", "push-loca
 _DEVICE_TARGETS = {"$null", "nul"}
 
 
-def _heredoc_markers(line: str) -> list[tuple[str, bool]]:
-    """Heredoc terminators opened on *line*, found with the quote-aware lexer.
-
-    A ``<<`` inside quotes lexes as part of a word, so ``echo "<<EOF"`` opens
-    nothing. Lines that do not lex (e.g. a quote continuing onto the next line)
-    open nothing either, which keeps every following line visible as commands.
-    """
-    tokens = _lex(line, powershell=False)
+def _heredoc_markers(tokens: list[str]) -> list[tuple[str, bool]]:
+    """Heredoc terminators opened in a token stream (``<<`` / ``<<-`` operators)."""
     markers: list[tuple[str, bool]] = []
     for i, token in enumerate(tokens[:-1]):
         if token in ("<<", "<<-"):
@@ -179,17 +173,23 @@ def _heredoc_markers(line: str) -> list[tuple[str, bool]]:
 def _strip_heredocs(command: str) -> str:
     """Drop heredoc bodies: their lines are data, not commands.
 
-    Fails closed: if a heredoc is never terminated, the lines after it are kept
-    and parsed as commands rather than silently ignored.
+    Openers are found by lexing *everything kept so far*, so quote state carries
+    across lines: a ``<<EOF`` that sits inside a string opened on an earlier
+    line is text, not a heredoc. If the text so far does not lex (an open
+    quote), nothing is treated as a heredoc. An unterminated heredoc keeps the
+    rest of the command. Both cases fail closed: more lines get checked.
     """
     lines = command.split("\n")
     out: list[str] = []
+    consumed = 0  # heredoc openers already handled
     i = 0
     while i < len(lines):
-        line = lines[i]
-        out.append(line)
+        out.append(lines[i])
         i += 1
-        for word, dash in _heredoc_markers(line):
+        tokens = _lex("\n".join(out), powershell=False)
+        markers = _heredoc_markers(tokens)
+        for word, dash in markers[consumed:]:
+            consumed += 1
             end = i
             while end < len(lines):
                 candidate = lines[end].lstrip("\t") if dash else lines[end]
@@ -219,9 +219,12 @@ def _is_operator(token: str) -> bool:
     return bool(token) and all(c in ";&|<>\n" for c in token)
 
 
-def _segments(tokens: list[str]) -> list[tuple[list[str], list[str]]]:
-    """Split tokens into simple commands: [(words, redirect targets)]."""
-    result: list[tuple[list[str], list[str]]] = []
+def _segments(tokens: list[str]) -> list[tuple[list[str], list[str], str]]:
+    """Split tokens into simple commands: [(words, redirect targets, separator)].
+
+    *separator* is the operator that ended the command (``""`` at the end).
+    """
+    result: list[tuple[list[str], list[str], str]] = []
     words: list[str] = []
     redirects: list[str] = []
     i = 0
@@ -242,14 +245,14 @@ def _segments(tokens: list[str]) -> list[tuple[list[str], list[str]]]:
             continue
         if _is_operator(token):
             if words or redirects:
-                result.append((words, redirects))
+                result.append((words, redirects, token))
             words, redirects = [], []
             i += 1
             continue
         words.append(token)
         i += 1
     if words or redirects:
-        result.append((words, redirects))
+        result.append((words, redirects, ""))
     return result
 
 
@@ -264,8 +267,8 @@ def _is_absolute(target: str) -> bool:
     return target.startswith(("/", "\\", "~")) or bool(re.match(r"^[A-Za-z]:[\\/]", target))
 
 
-def _next_dir(current: str | None, words: list[str]) -> str | None:
-    """Directory after a ``cd``-like command, or ``None`` if it can't be known."""
+def _next_dir(current: str, words: list[str]) -> str | None:
+    """Directory after a ``cd``-like command from *current*, or ``None`` if unknown."""
     args = [w for w in words[1:] if not w.startswith("-")]
     if words[0].lower() in ("popd",) or len(args) != 1:
         return None
@@ -289,13 +292,19 @@ def write_targets(command: str, *, powershell: bool = False) -> list[str]:
         return []
     tokens = _lex(_strip_heredocs(command), powershell=powershell)
     found: list[str] = []
-    cd_dir: str | None = None  # known directory change, relative to the start
-    for words, redirects in _segments(tokens):
+    # Every directory the remaining commands might run in, relative to the
+    # start ("" = the starting directory). A `cd` followed by `&&`, `;` or a
+    # newline moves there; after `||`, `|`, `&`, or a cd whose target is
+    # unknown, both the old and the new directory stay possible.
+    dirs: set[str] = {""}
+    for words, redirects, sep in _segments(tokens):
         targets = list(redirects)
         stripped = _strip_prefixes(words)
         if stripped:
             if stripped[0].lower() in _CD_COMMANDS:
-                cd_dir = _next_dir(cd_dir, stripped)
+                moved = {d for d in (_next_dir(base, stripped) for base in dirs) if d is not None}
+                certain = sep in ("&&", ";", "\n") and len(moved) == len(dirs)
+                dirs = moved if certain else dirs | moved
                 continue
             if powershell:
                 ps = _powershell_targets(stripped)
@@ -304,9 +313,11 @@ def write_targets(command: str, *, powershell: bool = False) -> list[str]:
             else:
                 targets.extend(_posix_targets(stripped))
         for target in targets:
-            if cd_dir and not _is_absolute(target):
-                target = f"{cd_dir.rstrip('/')}/{target}"
-            found.append(target)
+            if _is_absolute(target):
+                found.append(target)
+                continue
+            for base in sorted(dirs):
+                found.append(f"{base.rstrip('/')}/{target}" if base else target)
     seen: set[str] = set()
     unique: list[str] = []
     for target in found:

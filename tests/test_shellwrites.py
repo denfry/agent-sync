@@ -28,6 +28,9 @@ from agent_sync.shellwrites import write_targets
         ("cd src && echo x > a.py; ls", ["src/a.py"]),
         ("cd src && cd lib && rm x.py", ["src/lib/x.py"]),
         ("cd && rm x.py", ["x.py"]),  # unknown dir: still checked, not skipped
+        ("cd src || rm x.py", ["x.py", "src/x.py"]),  # cd may have failed: check both
+        ("cd src | true; rm x.py", ["x.py", "src/x.py"]),  # pipeline cd runs in a subshell
+        ("echo \"\n<<EOF\"\nrm locked.py", ["locked.py"]),  # << inside a multi-line string
         ("echo \"<<EOF\"\nrm locked.py", ["locked.py"]),  # quoted << is not a heredoc
         ("cat <<EOF\nrm a.py", ["a.py"]),  # unterminated heredoc: fail closed
         ("cd src && echo x > /abs/a.py", ["/abs/a.py"]),
