@@ -27,7 +27,7 @@ from pathlib import Path
 
 from . import db, paths
 from .errors import NotFound, UsageError
-from .models import AGENT_ACTIVE, OPERATOR_ID, Agent
+from .models import AGENT_ACTIVE, OPERATOR_ID, Agent, Message
 
 REGISTRY_FILENAME = "registry.sqlite"
 
@@ -232,3 +232,37 @@ def sender_label(agent: Agent) -> str:
     """How a cross-project sender appears in the receiving project."""
     project = paths.repo_root().name or "project"
     return f"{agent.name}@{project}"
+
+
+def send_to_project(
+    conn: sqlite3.Connection,
+    agent_id: str,
+    project_identifier: str,
+    recipient: str,
+    body: str,
+) -> tuple[Message, Project, str]:
+    """Deliver *body* into another project's database.
+
+    The message is written to *that* project's ``messages`` table with a sender
+    label like ``backend@shop-api``, so its agents receive it through their own
+    hooks and can answer with ``send --project <this project>``. Nothing else in
+    the other project (locks, tasks) is touched. A note is logged locally.
+    Returns ``(message, project, sender_label)``.
+    """
+    from . import messages
+
+    project = find_project(project_identifier)
+    me = db.get_agent(conn, agent_id) or db.ensure_agent(conn, agent_id)
+    label = sender_label(me)
+    remote = db.connect(project_db_path(project))
+    try:
+        msg = messages.send_message(remote, label, recipient, body)
+    finally:
+        remote.close()
+    messages.log_activity(
+        conn,
+        agent_id,
+        event_type="message",
+        body=f"sent {msg.id} to {recipient} in project {project.name}",
+    )
+    return msg, project, label

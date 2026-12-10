@@ -515,27 +515,8 @@ def cmd_send(args: argparse.Namespace) -> int:
 def _send_cross_project(
     conn: sqlite3.Connection, agent_id: str, args: argparse.Namespace
 ) -> int:
-    """Deliver a message into another project's database.
-
-    The message is written to *that* project's ``messages`` table with a sender
-    label like ``backend@shop-api``, so its agents receive it through their own
-    hooks and can answer with ``send --project <this project>``. Nothing else in
-    the other project (locks, tasks) is touched.
-    """
-    project = registry.find_project(args.project)
-    me = db.get_agent(conn, agent_id)
-    assert me is not None  # _acting_agent just upserted it
-    label = registry.sender_label(me)
-    remote = db.connect(registry.project_db_path(project))
-    try:
-        msg = messages.send_message(remote, label, args.to, args.message)
-    finally:
-        remote.close()
-    messages.log_activity(
-        conn,
-        agent_id,
-        event_type="message",
-        body=f"sent {msg.id} to {args.to} in project {project.name}",
+    msg, project, label = registry.send_to_project(
+        conn, agent_id, args.project, args.to, args.message
     )
     print(f"Sent `{msg.id}` to {msg.recipient} in project {project.name} as {label}")
     return 0
@@ -695,6 +676,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             if check.fix and check.level != "ok":
                 print(f"       fix: {check.fix}")
     return 1 if report.failed else 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from . import mcp_server
+
+    return mcp_server.main(root=args.root)
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
@@ -1012,6 +999,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--target", default=None, help="Repo root (default: detected)")
     p_doctor.add_argument("--json", action="store_true", help="Machine-readable JSON output")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    p_mcp = sub.add_parser(
+        "mcp", help="Run the MCP server over stdio (for Cursor, Codex, Gemini, Claude...)"
+    )
+    p_mcp.add_argument(
+        "--root", default=None,
+        help="Repository root to coordinate (default: detected from the working directory)",
+    )
+    p_mcp.set_defaults(func=cmd_mcp)
 
     p_hook = sub.add_parser("hook", help="Run a Claude Code hook handler")
     p_hook.add_argument(
