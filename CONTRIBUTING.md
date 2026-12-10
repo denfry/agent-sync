@@ -14,6 +14,11 @@ python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\a
 pip install -e ".[dev]"                               # editable install + pytest
 ```
 
+The skill lives in two places: `skills/agent-sync/SKILL.md` (for plugin/skill
+installs from the repo) and `src/agent_sync/skill/SKILL.md` (bundled in the
+wheel for `agent-sync install`). Edit the first and copy it over; a test fails
+if they differ.
+
 You can also work without installing: a bare `pytest` works because
 `pyproject.toml` sets `pythonpath = ["src"]`, and the scripts in `scripts/` add
 `src/` to `sys.path` themselves.
@@ -47,12 +52,16 @@ src/agent_sync/
   errors.py     typed errors + their exit codes
   models.py     dataclasses + status constants
   db.py         connection, schema, time helpers, agent records, staleness
-  locks.py      file locks with TTL
+  locks.py      file locks with TTL and lease renewal
   tasks.py      task lifecycle
   messages.py   messages, decisions, activity log
   git_utils.py  best-effort git info (never raises)
   render.py     verbose + compact status renderers
+  shellwrites.py best-effort write-target detection for shell commands
+  registry.py   per-user cross-project presence registry + cross-project send
   hooks.py      Claude Code hook handlers
+  installer.py  install / uninstall / doctor (bundles skill/SKILL.md)
+  mcp_server.py stdio MCP server (JSON-RPC, stdlib only)
   cli.py        argparse parsing + command handlers (thin)
 ```
 
@@ -91,7 +100,8 @@ with a `conn`, without going through `argparse`.
    returns an exit code. Read identity from `payload`/env; tolerate empty input.
 2. Register it in the `HANDLERS` dict so `agent-sync hook <event>` dispatches to
    it.
-3. Add it to `examples/settings.json` (and the skill installer's `HOOK_EVENTS`).
+3. Add it to `installer.HOOK_EVENTS`, `examples/settings.json` and the legacy
+   skill installer's `HOOK_EVENTS`.
 4. Add tests in `tests/test_hooks_*.py`, passing the payload and a `conn`
    directly (no subprocess).
 
