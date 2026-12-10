@@ -171,3 +171,13 @@ def test_stdio_subprocess_round_trip(repo):
     assert [r["id"] for r in replies] == [1, 2, 3]
     assert replies[0]["result"]["protocolVersion"] == "2025-11-25"
     assert replies[2]["result"]["structuredContent"]["locks"][0]["file_path"] == "a.py"
+
+
+def test_shared_identity_is_not_marked_offline_on_disconnect(conn):
+    db.ensure_agent(conn, "agent-shared")
+    mcp_server.serve(io.BytesIO(b""), io.BytesIO(), conn=conn, agent_id="agent-shared")
+    assert db.get_agent(conn, "agent-shared").status != AGENT_OFFLINE
+
+
+def test_lock_wait_is_capped(server):
+    assert _call(server, "lock", path="a.py", wait_seconds=500)["isError"] is True

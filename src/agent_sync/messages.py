@@ -21,8 +21,12 @@ def send_message(
     body: str,
     *,
     reply_to: str | None = None,
+    origin_project: str | None = None,
 ) -> Message:
     """Send *body* to *recipient* (an id, name, role, or ``all``).
+
+    *origin_project* marks a message delivered from another project; such
+    messages are labelled as foreign when pushed and never force a ``Stop``.
 
     *reply_to*, when given, threads this message under an existing message id; it
     must reference a real message (raises :class:`NotFound` otherwise).
@@ -38,9 +42,10 @@ def send_message(
                 raise NotFound(f"No message with id {reply_to!r} to reply to")
         conn.execute(
             """INSERT INTO messages
-               (id, sender_agent_id, recipient, body, created_at, read_at, reply_to)
-               VALUES (?, ?, ?, ?, ?, NULL, ?)""",
-            (msg_id, sender_agent_id, recipient, body, ts, reply_to),
+               (id, sender_agent_id, recipient, body, created_at, read_at, reply_to,
+                origin_project)
+               VALUES (?, ?, ?, ?, ?, NULL, ?, ?)""",
+            (msg_id, sender_agent_id, recipient, body, ts, reply_to, origin_project),
         )
     return get_message(conn, msg_id)
 
@@ -124,7 +129,9 @@ def undelivered(
     )
     params: list[object] = [*keys, agent_id, agent_id]
     if directed_only:
-        sql += " AND m.recipient != ?"
+        # Only same-project messages aimed at this agent may interrupt a Stop;
+        # a message from another project is never allowed to force a turn.
+        sql += " AND m.recipient != ? AND m.origin_project IS NULL"
         params.append(RECIPIENT_ALL)
     sql += " ORDER BY m.created_at"
     rows = conn.execute(sql, params).fetchall()

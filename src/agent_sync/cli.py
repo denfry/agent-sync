@@ -421,11 +421,7 @@ def cmd_projects(args: argparse.Namespace) -> int:
     if not projects:
         print("No other projects with active agents.")
         return 0
-    for project in projects:
-        print(f"{project.name}  ({project.active_count} active)  {project.root}")
-        for agent in project.agents:
-            role = f" — {agent.role}" if agent.role else ""
-            print(f"  {agent.name} [{agent.status}]{role}")
+    sys.stdout.write(render.render_projects(projects))
     print(
         "\nRead-only view. To message one: "
         "agent-sync send --project NAME --to AGENT --message \"...\""

@@ -326,6 +326,8 @@ def hook_user_prompt_submit(
             f"act, and reply with `agent-sync send --to <name> --message \"...\"` "
             f"if a response is needed."
         )
+        if any(m.is_foreign for m in pending):
+            instruction += " " + render.FOREIGN_NOTE
         out.write(
             json.dumps(
                 {

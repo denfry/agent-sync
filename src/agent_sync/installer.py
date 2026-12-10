@@ -441,14 +441,21 @@ def doctor(root: Path) -> Report:
     # database
     db_file = root / ".claude" / paths.COORD_DIRNAME / paths.DB_FILENAME
     try:
-        conn = db.connect(db_file)
-        try:
-            with db.transaction(conn):
+        _safe_target(root, db_file)
+        if not db_file.exists():
+            report.add("database", WARN, f"{db_file} does not exist yet",
+                       "run `agent-sync install` (any command also creates it)")
+        else:
+            # Read-only: doctor must not create or migrate anything.
+            conn = sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True)
+            try:
                 conn.execute("SELECT count(*) FROM agents").fetchone()
-            journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
-        finally:
-            conn.close()
-        report.add("database", OK, f"{db_file} (journal={journal})")
+                journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            finally:
+                conn.close()
+            report.add("database", OK, f"{db_file} (journal={journal})")
+    except UsageError as exc:
+        report.add("database", FAIL, exc.message, "remove the symlink under .claude/")
     except (sqlite3.Error, OSError) as exc:
         report.add("database", FAIL, f"{db_file}: {exc}", "check permissions on .claude/")
 

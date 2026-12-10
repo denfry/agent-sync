@@ -45,7 +45,9 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
-MAX_WAIT_SECONDS = 120  # cap for a blocking lock inside one tool call
+# Cap for a blocking lock inside one tool call. The server is single-threaded,
+# so a long wait would also stall pings; clients often time out after ~30s.
+MAX_WAIT_SECONDS = 20
 
 INSTRUCTIONS = (
     "agent-sync coordinates several AI coding agents working in the same "
@@ -58,6 +60,9 @@ INSTRUCTIONS = (
     "Agents in other projects are listed for awareness only: message them with "
     "`send` + `project` only when the user asks you to."
 )
+
+
+PRIVATE_ID_PREFIX = "mcp-"
 
 
 class ToolError(Exception):
@@ -326,10 +331,14 @@ class Server:
         wait = _int(args, "wait_seconds", lo=1, hi=MAX_WAIT_SECONDS)
         reason = _str(args, "reason")
         if wait:
-            lock = locks.acquire_lock_blocking(
-                self.conn, self.agent_id, key, reason=reason, ttl_minutes=ttl, kind=kind,
-                wait_seconds=wait,
-            )
+            try:
+                lock = locks.acquire_lock_blocking(
+                    self.conn, self.agent_id, key, reason=reason, ttl_minutes=ttl,
+                    kind=kind, wait_seconds=wait,
+                )
+            except AgentSyncError as exc:
+                raise ToolError(f"{exc.message} (still locked after {wait}s; call "
+                                f"lock again to keep waiting, or do other work)") from None
         else:
             lock = locks.acquire_lock(
                 self.conn, self.agent_id, key, reason=reason, ttl_minutes=ttl, kind=kind
@@ -411,10 +420,10 @@ class Server:
                 f"{' — ' + agent.note if agent.note else ''}"), agent.as_dict()
 
     def t_list_projects(self, args: dict) -> tuple[str, Any]:
-        data = [p.as_dict() for p in registry.list_projects()]
-        if not data:
+        projects = registry.list_projects()
+        if not projects:
             return "No other projects with active agents.", {"projects": []}
-        return render.render_json(data), {"projects": data}
+        return render.render_projects(projects), {"projects": [p.as_dict() for p in projects]}
 
     def t_heartbeat(self, args: dict) -> tuple[str, Any]:
         self._me()
@@ -546,7 +555,7 @@ def resolve_identity() -> str:
     if os.environ.get("AGENT_SYNC_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") \
             or os.environ.get("CLAUDE_SESSION_ID"):
         return db.resolve_agent_id()
-    return f"mcp-{uuid.uuid4().hex[:12]}"
+    return f"{PRIVATE_ID_PREFIX}{uuid.uuid4().hex[:12]}"
 
 
 def serve(
@@ -580,11 +589,15 @@ def serve(
     except KeyboardInterrupt:
         pass
     finally:
-        try:
-            if db.get_agent(conn, server.agent_id) is not None:
-                db.set_agent_status(conn, server.agent_id, AGENT_OFFLINE)
-        except sqlite3.Error:
-            pass
+        # Only an identity private to this process may be marked offline: a
+        # shared one (AGENT_SYNC_ID / the Claude Code session id) is the same
+        # agent the hooks serve, which is still working after we disconnect.
+        if server.agent_id.startswith(PRIVATE_ID_PREFIX):
+            try:
+                if db.get_agent(conn, server.agent_id) is not None:
+                    db.set_agent_status(conn, server.agent_id, AGENT_OFFLINE)
+            except sqlite3.Error:
+                pass
         if own:
             conn.close()
     return 0

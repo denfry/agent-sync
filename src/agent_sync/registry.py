@@ -65,10 +65,11 @@ def registry_path() -> Path:
 def _connect() -> sqlite3.Connection:
     path = registry_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=10.0, isolation_level=None)
+    # Short timeouts: this runs inside hooks, and the registry is optional.
+    conn = sqlite3.connect(str(path), timeout=2.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=2000")
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=10000")
     conn.executescript(_SCHEMA)
     return conn
 
@@ -158,13 +159,16 @@ def list_projects(
     if not enabled() or not registry_path().exists():
         return []
     current = _project_key(paths.repo_root())
-    conn = _connect()
     try:
-        rows = conn.execute(
-            "SELECT * FROM presence ORDER BY project_name, last_seen DESC"
-        ).fetchall()
-    finally:
-        conn.close()
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM presence ORDER BY project_name, last_seen DESC"
+            ).fetchall()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError) as exc:
+        raise UsageError(f"cannot read the project registry ({exc})") from None
     projects: dict[str, Project] = {}
     for row in rows:
         root = row["project_root"]
@@ -256,7 +260,10 @@ def send_to_project(
     label = sender_label(me)
     remote = db.connect(project_db_path(project))
     try:
-        msg = messages.send_message(remote, label, recipient, body)
+        msg = messages.send_message(
+            remote, label, recipient, body,
+            origin_project=paths.repo_root().name or "project",
+        )
     finally:
         remote.close()
     messages.log_activity(

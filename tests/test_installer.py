@@ -178,3 +178,10 @@ def test_install_refuses_symlinked_skill_dir(target, tmp_path_factory):
         pytest.skip("symlinks not permitted on this system")
     assert cli.main(["install", "--target", str(target)]) != 0
     assert list(outside.iterdir()) == []
+
+
+def test_doctor_does_not_create_the_database(target, capsys):
+    cli.main(["doctor", "--target", str(target), "--json"])
+    assert not (target / ".claude" / "coordination" / "state.sqlite").exists()
+    checks = {c["name"]: c["level"] for c in json.loads(capsys.readouterr().out)}
+    assert checks["database"] == "warn"

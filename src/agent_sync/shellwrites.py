@@ -24,12 +24,6 @@ from __future__ import annotations
 import re
 import shlex
 
-# Separators between simple commands. Pipes count: ``cat a | tee b`` writes b.
-_SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|\n]|(?<![<>&0-9])&(?![>&])")
-
-# Redirection operators, possibly glued to their target (``>out.txt``).
-_REDIRECT = re.compile(r"^(?:[0-9]*|&)>>?(?:\|)?(?P<target>.*)$")
-
 # Commands whose every non-option operand is written (created, deleted, changed).
 _ALL_OPERANDS = {
     "rm", "unlink", "shred", "touch", "truncate", "mv", "chmod", "chown",
@@ -47,13 +41,6 @@ _PS_WRITERS = {
 
 # Leading words that do not change which program runs.
 _PREFIXES = {"sudo", "env", "command", "nohup", "time", "exec", "builtin", "xargs"}
-
-
-def _tokens(segment: str) -> list[str]:
-    try:
-        return shlex.split(segment, posix=True)
-    except ValueError:  # unbalanced quotes etc.: give up on this segment
-        return []
 
 
 def _strip_prefixes(words: list[str]) -> list[str]:
@@ -81,25 +68,27 @@ def _operands(words: list[str]) -> list[str]:
     return out
 
 
+# In-place flags: sed's no-argument short options may share a cluster with -i
+# (-ni, -Ei); perl's likewise (-pi, -ni). Anything after an option that takes an
+# argument (-e, -M...) is that argument, so only these exact shapes count.
+_SED_IN_PLACE = re.compile(r"^-[nErsuz]*i|^--in-place(=|$)")
+_PERL_IN_PLACE = re.compile(r"^-[nplaswtTUWXc]*i")
+_SCRIPT_FLAGS = {"-e", "--expression", "-f", "--file", "-E"}
+
+
 def _sed_like_targets(words: list[str]) -> list[str]:
     """Files edited in place by ``sed -i`` / ``perl -i`` (else nothing)."""
-    def _is_in_place(word: str) -> bool:
-        if word.startswith("--"):
-            return word == "--in-place" or word.startswith("--in-place=")
-        # -i, -i.bak, or a short-option cluster such as -ni / -pi / -Ei.
-        return word.startswith("-") and "i" in word[1:].split(".", 1)[0]
-
-    in_place = any(_is_in_place(w) for w in words[1:])
-    if not in_place:
+    pattern = _PERL_IN_PLACE if words[0].rsplit("/", 1)[-1] == "perl" else _SED_IN_PLACE
+    if not any(pattern.match(w) for w in words[1:]):
         return []
-    has_script_flag = any(w in ("-e", "--expression", "-f", "--file") for w in words[1:])
+    has_script_flag = any(w in _SCRIPT_FLAGS for w in words[1:])
     operands: list[str] = []
     skip_next = False
     for word in words[1:]:
         if skip_next:
             skip_next = False
             continue
-        if word in ("-e", "--expression", "-f", "--file"):
+        if word in _SCRIPT_FLAGS:
             skip_next = True
             continue
         if word.startswith("-"):
@@ -166,55 +155,124 @@ def _powershell_targets(words: list[str]) -> list[str]:
     return [target] if target else []
 
 
-def _redirect_targets(words: list[str]) -> tuple[list[str], list[str]]:
-    """Split redirect targets out of *words*; return (targets, remaining words)."""
-    targets: list[str] = []
-    rest: list[str] = []
+_HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_CD_COMMANDS = {"cd", "pushd", "popd", "chdir", "set-location", "sl", "push-location"}
+_DEVICE_TARGETS = {"$null", "nul"}
+
+
+def _strip_heredocs(command: str) -> str:
+    """Drop heredoc bodies: their lines are data, not commands."""
+    out: list[str] = []
+    pending: list[tuple[str, bool]] = []  # (terminator, strip leading tabs)
+    for line in command.split("\n"):
+        if pending:
+            word, dash = pending[0]
+            if (line.lstrip("\t") if dash else line).strip() == word:
+                pending.pop(0)
+            continue
+        out.append(line)
+        for match in _HEREDOC.finditer(line):
+            if line[max(0, match.start() - 1):match.start()] == "<":
+                continue  # `<<<` here-string, not a heredoc
+            pending.append((match.group(3), match.group(1) == "-"))
+    return "\n".join(out)
+
+
+def _lex(command: str, *, powershell: bool) -> list[str]:
+    """Tokenize with operators split out and quotes respected; [] if unparsable."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    if powershell:
+        lexer.escape = ""  # backslash is a path separator, not an escape
+    try:
+        return list(lexer)
+    except ValueError:  # unbalanced quotes etc.: give up rather than guess
+        return []
+
+
+def _is_operator(token: str) -> bool:
+    return bool(token) and all(c in ";&|<>\n" for c in token)
+
+
+def _segments(tokens: list[str]) -> list[tuple[list[str], list[str]]]:
+    """Split tokens into simple commands: [(words, redirect targets)]."""
+    result: list[tuple[list[str], list[str]]] = []
+    words: list[str] = []
+    redirects: list[str] = []
     i = 0
-    while i < len(words):
-        word = words[i]
-        match = _REDIRECT.match(word)
-        if match and word not in ("-", ">=") and ">" in word:
-            glued = match.group("target")
-            if glued:
-                targets.append(glued)
-            elif i + 1 < len(words):
-                targets.append(words[i + 1])
-                i += 1
+    while i < len(tokens):
+        token = tokens[i]
+        if _is_operator(token) and ">" in token:
+            if words and words[-1].isdigit():
+                words.pop()  # `2>file`: the 2 is a descriptor, not an argument
+            target = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if token.endswith("&") or target.startswith("&"):
+                pass  # `>&2`, `2>&1`: duplicating a descriptor
+            elif target and not _is_operator(target):
+                redirects.append(target)
+            i += 2
+            continue
+        if _is_operator(token) and "<" in token:
+            i += 2  # input redirection / heredoc marker: the next word is input
+            continue
+        if _is_operator(token):
+            if words or redirects:
+                result.append((words, redirects))
+            words, redirects = [], []
             i += 1
             continue
-        rest.append(word)
+        words.append(token)
         i += 1
-    # `2>&1`, `>&2`: duplicating a descriptor, not a file.
-    return [t for t in targets if not t.startswith("&") and t not in ("/dev/null", "$null", "nul", "NUL")], rest
+    if words or redirects:
+        result.append((words, redirects))
+    return result
+
+
+def _usable(target: str) -> bool:
+    low = target.strip().lower()
+    if not low or low in _DEVICE_TARGETS or low.startswith(("/dev/", "&")):
+        return False
+    return not any(c in target for c in "*?$`{}")
+
+
+def _is_absolute(target: str) -> bool:
+    return target.startswith(("/", "\\", "~")) or bool(re.match(r"^[A-Za-z]:[\\/]", target))
 
 
 def write_targets(command: str, *, powershell: bool = False) -> list[str]:
-    """Return the file paths *command* appears to write, in order, de-duplicated."""
+    """Return the file paths *command* appears to write, in order, de-duplicated.
+
+    After a directory change (``cd``, ``Set-Location``...) relative targets are
+    dropped: they would be resolved against the wrong directory.
+    """
     if not command or not isinstance(command, str):
         return []
+    tokens = _lex(_strip_heredocs(command), powershell=powershell)
     found: list[str] = []
-    for segment in _SEGMENT_SPLIT.split(command):
-        segment = segment.strip()
-        if not segment:
-            continue
-        words = _tokens(segment)
-        if not words:
-            continue
-        redirects, words = _redirect_targets(words)
-        found.extend(redirects)
-        if powershell:
-            found.extend(_powershell_targets(words))
-            # PowerShell scripts often call POSIX-named aliases too (rm, cp, mv).
-            if not _powershell_targets(words):
-                found.extend(_posix_targets(words))
-        else:
-            found.extend(_posix_targets(words))
+    moved = False
+    for words, redirects in _segments(tokens):
+        targets = list(redirects)
+        stripped = _strip_prefixes(words)
+        if stripped:
+            if stripped[0].lower() in _CD_COMMANDS:
+                moved = True
+                continue
+            if powershell:
+                ps = _powershell_targets(stripped)
+                # PowerShell scripts often call POSIX-named aliases too (rm, cp).
+                targets.extend(ps or _posix_targets(stripped))
+            else:
+                targets.extend(_posix_targets(stripped))
+        for target in targets:
+            if moved and not _is_absolute(target):
+                continue
+            found.append(target)
     seen: set[str] = set()
     unique: list[str] = []
     for target in found:
         target = target.strip()
-        if not target or target in seen or any(c in target for c in "*?$`"):
+        if not _usable(target) or target in seen:
             continue
         seen.add(target)
         unique.append(target)

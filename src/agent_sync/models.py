@@ -150,6 +150,12 @@ class Message:
     read_at: str | None
     reply_to: str | None = None
     acked_at: str | None = None
+    origin_project: str | None = None
+
+    @property
+    def is_foreign(self) -> bool:
+        """Sent by an agent in another project (via ``send --project``)."""
+        return bool(self.origin_project)
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -166,6 +172,7 @@ class Message:
             read_at=row["read_at"],
             reply_to=row["reply_to"] if "reply_to" in keys else None,
             acked_at=row["acked_at"] if "acked_at" in keys else None,
+            origin_project=row["origin_project"] if "origin_project" in keys else None,
         )
 
 

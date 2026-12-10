@@ -25,7 +25,10 @@ from agent_sync.shellwrites import write_targets
         ("cp src/a.py dst/a.py", ["dst/a.py"]),
         ("touch new.txt", ["new.txt"]),
         ("dd if=/dev/zero of=disk.img bs=1", ["disk.img"]),
-        ("cd src && echo x > a.py; ls", ["a.py"]),
+        ("cd src && echo x > a.py; ls", []),  # relative after cd: unknown dir
+        ("cd src && echo x > /abs/a.py", ["/abs/a.py"]),
+        ("echo x > a.py\nrm b.py", ["a.py", "b.py"]),
+        ("sed -ni 's/a/b/p' f.txt", ["f.txt"]),
         ("sudo tee /etc/hosts", ["/etc/hosts"]),
         ("FOO=1 rm a.txt", ["a.txt"]),
     ],
@@ -48,6 +51,13 @@ def test_posix_write_targets(command, expected):
         "echo 'unbalanced",
         "rm *.tmp",  # globs are not resolved
         "echo $X > $OUT",  # variables are not resolved
+        'echo "a; rm b.py; c"',  # separators inside quotes are text
+        "cat > /dev/stdout",
+        "echo x | tee /dev/null",
+        "cat <<EOF\nrm old.py\nEOF",  # heredoc body is data
+        "perl -MFile::Basename -e 'print 1' file.pl",
+        'git commit -m "> fix"',
+        "find . -name x -exec cat {} \\;",
         "",
     ],
 )
@@ -67,9 +77,19 @@ def test_commands_without_detectable_writes(command):
         ("Copy-Item -Path a.txt -Destination b.txt", ["b.txt"]),
         ("Copy-Item a.txt b.txt", ["b.txt"]),
         ("echo x > out.txt", ["out.txt"]),
+        ("Set-Content -Path src\\a.py -Value x", ["src\\a.py"]),
+        ("Remove-Item C:\\proj\\a.py", ["C:\\proj\\a.py"]),
+        ("Set-Location sub; Set-Content a.py x", []),
         ("Get-ChildItem", []),
         ("Get-Content a.txt", []),
     ],
 )
 def test_powershell_write_targets(command, expected):
     assert write_targets(command, powershell=True) == expected
+
+
+def test_heredoc_target_itself_is_still_detected():
+    assert write_targets("cat > notes.md <<'EOF'\nrm old.py\nEOF\necho done > log.txt") == [
+        "notes.md",
+        "log.txt",
+    ]

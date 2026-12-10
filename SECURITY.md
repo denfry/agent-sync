@@ -97,8 +97,9 @@ as your home directory is. No locks, tasks, message bodies or file contents are
 stored there. `send --project` writes a message into another project's
 database; it only reaches projects already listed in the registry, so a typo
 cannot create a database in an arbitrary directory. Messages from another
-project arrive framed as untrusted data, with the sender shown as
-`name@project`. Disable the registry with `AGENT_SYNC_GLOBAL=0`.
+project arrive framed as untrusted data, labelled as coming from another
+project, with the sender shown as `name@project`; they are never allowed to
+force a continuation through the `Stop` hook. Disable the registry with `AGENT_SYNC_GLOBAL=0`.
 
 ## `install` and `doctor`
 

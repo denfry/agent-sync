@@ -384,8 +384,9 @@ agent-sync send --project shop-api --to backend --message "schema v3 is live"
 ```
 
 It lands in `shop-api`'s own database and is pushed to its agents by their hooks,
-with the sender shown as `frontend@web`. Nothing else crosses over: no locks,
-tasks or files. The skill tells agents to do this only on your request. Set
+with the sender shown as `frontend@web` and the message marked as coming from
+another project. Such a message never blocks an agent's turn-end the way a
+local directed message does. Nothing else crosses over: no locks, tasks or files. The skill tells agents to do this only on your request. Set
 `AGENT_SYNC_GLOBAL=0` to switch the registry off.
 
 ## Data storage

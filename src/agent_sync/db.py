@@ -184,6 +184,8 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("agents", "note", "TEXT"),
     # agents: when this agent was last mirrored into the cross-project registry.
     ("agents", "published_at", "TEXT"),
+    # messages: set when the message was sent from another project.
+    ("messages", "origin_project", "TEXT"),
 )
 
 TABLE_NAMES = (
@@ -472,10 +474,15 @@ def _publish_presence(
         return
     try:
         registry.publish(agent)
+    except Exception:  # noqa: BLE001 - presence mirroring is optional
+        pass
+    # Record the attempt even when it failed, so an unwritable registry costs
+    # one try per REGISTRY_REFRESH instead of one per hook call.
+    try:
         conn.execute(
             "UPDATE agents SET published_at = ? WHERE id = ?", (now_iso(), agent.id)
         )
-    except Exception:  # noqa: BLE001 - presence mirroring is optional
+    except sqlite3.Error:
         pass
 
 
@@ -526,6 +533,11 @@ def set_agent_status(conn: sqlite3.Connection, agent_id: str, status: str) -> No
             "UPDATE agents SET status = ?, last_seen = ? WHERE id = ?",
             (status, now_iso(), agent_id),
         )
+    agent = get_agent(conn, agent_id)
+    if agent is not None:
+        # Status changes (offline on SessionEnd) must reach other projects now,
+        # not after the agent decays there.
+        _publish_presence(conn, agent, None, None)
 
 
 def set_current_task(
