@@ -59,6 +59,12 @@ package-dir = { "" = "src" }
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+# The Claude Code skill ships inside the package so `agent-sync install` works
+# from a plain `pip install`. Keep it identical to skills/agent-sync/SKILL.md
+# (enforced by tests/test_installer.py).
+agent_sync = ["skill/SKILL.md", "py.typed"]
+
 [tool.pytest.ini_options]
 minversion = "7.0"
 testpaths = ["tests"]

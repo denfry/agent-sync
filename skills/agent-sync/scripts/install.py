@@ -9,6 +9,11 @@ existing hooks are merged rather than replaced.
 Usage::
 
     python skills/agent-sync/scripts/install.py [--target DIR] [--write-settings]
+
+Prefer ``agent-sync install`` once the package is installed: it bundles this
+skill, upgrades hook entries from older versions in place, git-ignores the
+coordination state and can register the MCP server. This script remains for
+setting a repo up straight from a source checkout.
 """
 
 from __future__ import annotations
@@ -26,8 +31,8 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 HOOK_EVENTS = {
     "SessionStart": ("", "agent-sync hook session-start"),
     "UserPromptSubmit": ("", "agent-sync hook user-prompt-submit"),
-    "PreToolUse": ("Edit|Write|MultiEdit", "agent-sync hook pre-tool-use"),
-    "PostToolUse": ("Edit|Write|MultiEdit", "agent-sync hook post-tool-use"),
+    "PreToolUse": ("Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell", "agent-sync hook pre-tool-use"),
+    "PostToolUse": ("Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell", "agent-sync hook post-tool-use"),
     "Stop": ("", "agent-sync hook stop"),
     "SessionEnd": ("", "agent-sync hook session-end"),
 }

@@ -653,6 +653,50 @@ def cmd_console(args: argparse.Namespace) -> int:
     return console.run(interval=args.interval, name=args.name)
 
 
+def _target_root(args: argparse.Namespace) -> Path:
+    return Path(args.target).resolve() if args.target else paths.repo_root()
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    from . import installer
+
+    root = _target_root(args)
+    for line in installer.install(
+        root,
+        hooks=not args.no_hooks,
+        local=args.local,
+        mcp=args.mcp,
+        gitignore=not args.no_gitignore,
+    ):
+        print(line)
+    print("\nDone. Restart open Claude Code sessions to pick up the hooks, then run "
+          "`agent-sync doctor` to verify.")
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    from . import installer
+
+    lines = installer.uninstall(_target_root(args), purge=args.purge)
+    print("\n".join(lines) if lines else "Nothing to remove.")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from . import installer
+
+    report = installer.doctor(_target_root(args))
+    if args.json:
+        sys.stdout.write(render.render_json([c.as_dict() for c in report.checks]))
+    else:
+        marks = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL"}
+        for check in report.checks:
+            print(f"[{marks[check.level]}] {check.name}: {check.detail}")
+            if check.fix and check.level != "ok":
+                print(f"       fix: {check.fix}")
+    return 1 if report.failed else 0
+
+
 def cmd_hook(args: argparse.Namespace) -> int:
     return hooks.run_hook(args.event)
 
@@ -935,6 +979,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="Display name for you, the operator (default: 'operator')",
     )
     p_console.set_defaults(func=cmd_console)
+
+    p_install = sub.add_parser(
+        "install",
+        help="Set up this repo: skill, hooks, .gitignore (idempotent, upgrades old installs)",
+    )
+    p_install.add_argument("--target", default=None, help="Repo root (default: detected)")
+    p_install.add_argument(
+        "--local",
+        action="store_true",
+        help="Write hooks to .claude/settings.local.json (just you) instead of settings.json",
+    )
+    p_install.add_argument("--no-hooks", action="store_true", help="Skip the hooks")
+    p_install.add_argument(
+        "--mcp", action="store_true", help="Also register the MCP server in .mcp.json"
+    )
+    p_install.add_argument(
+        "--no-gitignore", action="store_true", help="Do not touch .gitignore"
+    )
+    p_install.set_defaults(func=cmd_install)
+
+    p_uninstall = sub.add_parser(
+        "uninstall", help="Remove agent-sync hooks, MCP entry and skill from this repo"
+    )
+    p_uninstall.add_argument("--target", default=None, help="Repo root (default: detected)")
+    p_uninstall.add_argument(
+        "--purge", action="store_true", help="Also delete the coordination database"
+    )
+    p_uninstall.set_defaults(func=cmd_uninstall)
+
+    p_doctor = sub.add_parser("doctor", help="Diagnose the setup and suggest fixes")
+    p_doctor.add_argument("--target", default=None, help="Repo root (default: detected)")
+    p_doctor.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    p_doctor.set_defaults(func=cmd_doctor)
 
     p_hook = sub.add_parser("hook", help="Run a Claude Code hook handler")
     p_hook.add_argument(
