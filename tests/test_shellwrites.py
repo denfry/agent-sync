@@ -30,8 +30,13 @@ from agent_sync.shellwrites import write_targets
         ("cd && rm x.py", ["x.py"]),  # unknown dir: still checked, not skipped
         ("cd src || rm x.py", ["x.py", "src/x.py"]),
         ("rm locked.py; echo 'dangling", ["locked.py"]),  # unclosed quote later on
-        ("cat <<-EOF > out.txt\n\trm a.py\n\tEOF\nrm b.py", ["out.txt", "b.py"]),
-        ("echo x \\\n<<EOF\nrm a.py\nEOF\nrm b.py", ["b.py"]),  # continuation line
+        # Heredoc bodies are scanned as commands (fail closed, see module doc).
+        ("cat <<-EOF > out.txt\n\trm a.py\n\tEOF\nrm b.py", ["out.txt", "a.py", "b.py"]),
+        ("echo x \\\n<<EOF\nrm a.py\nEOF\nrm b.py", ["a.py", "b.py"]),
+        ("echo $'it\\'s' <<EOF # \\\nrm a.py\nEOF", ["a.py"]),
+        ("echo $'it\\'s'; rm a.py", ["a.py"]),  # ANSI-C quoting
+        ("echo \"$'\" ; rm a.py", ["a.py"]),  # $' inside double quotes is literal
+        ("echo hi # don't\nrm a.py", ["a.py"]),  # apostrophe in a comment
         ("echo '<<EOF'\nrm a.py", ["a.py"]),  # cd may have failed: check both
         ("cd src | true; rm x.py", ["x.py", "src/x.py"]),  # pipeline cd runs in a subshell
         ("echo \"\n<<EOF\"\nrm locked.py", ["locked.py"]),  # << inside a multi-line string
@@ -70,7 +75,6 @@ def test_posix_write_targets(command, expected):
         'echo "a; rm b.py; c"',  # separators inside quotes are text
         "cat > /dev/stdout",
         "echo x | tee /dev/null",
-        "cat <<EOF\nrm old.py\nEOF",  # heredoc body is data
         "perl -MFile::Basename -e 'print 1' file.pl",
         'git commit -m "> fix"',
         "find . -name x -exec cat {} \\;",
@@ -104,9 +108,10 @@ def test_powershell_write_targets(command, expected):
     assert write_targets(command, powershell=True) == expected
 
 
-def test_heredoc_target_itself_is_still_detected():
+def test_heredoc_body_is_checked_like_commands():
     assert write_targets("cat > notes.md <<'EOF'\nrm old.py\nEOF\necho done > log.txt") == [
         "notes.md",
+        "old.py",
         "log.txt",
     ]
 

@@ -12,9 +12,13 @@ It is deliberately a heuristic, not a shell parser:
   (``>``, ``>>``, ``2>``, ``&>``), ``tee``, in-place editors (``sed -i``,
   ``perl -i``), and file-mutating utilities (``rm``, ``mv``, ``cp``, ``touch``,
   ``truncate``, ``dd of=``...) plus their PowerShell cmdlet equivalents.
-* It errs towards *missing* a write rather than inventing one: a false positive
-  would block a harmless command, which is worse for a cooperation tool than an
-  occasional miss. Commands it cannot tokenize yield no targets.
+* It never tries to out-guess the shell where guessing wrong would *hide* a
+  write. Heredoc bodies, for example, are scanned as if they were commands:
+  ``rm x`` inside a heredoc can cause a spurious block, but no quoting or
+  comment trick can make a real command look like heredoc data. An unclosed
+  quote is closed before lexing so the commands before it are still seen.
+* Where a guess could only *add* a write (option parsing, PowerShell
+  parameters), it errs towards missing one, to keep harmless commands usable.
 * Variables, globs, command substitution and scripts that write files
   internally (``python gen.py``) are invisible to it. Locks stay advisory.
 """
@@ -159,90 +163,68 @@ _CD_COMMANDS = {"cd", "pushd", "popd", "chdir", "set-location", "sl", "push-loca
 _DEVICE_TARGETS = {"$null", "nul"}
 
 
-_HEREDOC_WORD = re.compile(r"(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_WORD_START = " \t\n;&|()<>"
 
 
-def _scan_line(line: str, quote: str | None) -> tuple[str | None, bool, list[tuple[str, bool]]]:
-    """Scan one line with POSIX quoting carried over from the previous line.
+def _prepare_posix(command: str) -> str:
+    """Drop comments and replace bash ``$'...'`` strings with a placeholder word.
 
-    Returns ``(quote state at end of line, command line continues on the next
-    line, heredoc openers found outside quotes)``. Linear in the line length.
+    ``shlex`` does not know ANSI-C quoting, where ``\\'`` is an escaped quote:
+    ``echo $'it\\'s'; rm a.py`` would otherwise lex as one long quoted string and
+    hide the ``rm``. Comments are removed here, keeping their newline:
+    ``shlex``'s own comment handling swallows the newline and would glue the
+    next command onto the commented one. Linear, using bash's quote rules.
     """
-    markers: list[tuple[str, bool]] = []
-    j = 0
-    n = len(line)
-    while j < n:
-        ch = line[j]
+    out: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
         if quote == "'":
+            out.append(ch)
             if ch == "'":
                 quote = None
         elif quote == '"':
-            if ch == "\\":
-                j += 1  # escaped character inside double quotes
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(command[i + 1])
+                i += 1
             elif ch == '"':
                 quote = None
         elif ch == "\\":
-            j += 1  # escaped character
-        elif ch in "'\"":
-            quote = ch
-        elif ch == "#" and (j == 0 or line[j - 1] in " \t;&|"):
-            break  # comment to end of line
-        elif line.startswith("<<", j) and not line.startswith("<<<", j) and (
-            j == 0 or line[j - 1] != "<"
-        ):
-            match = _HEREDOC_WORD.match(line, j + 2)
-            if match:
-                markers.append((match.group(3), match.group(1) == "-"))
-                j = match.end()
-                continue
-            j += 2
+            out.append(command[i:i + 2])
+            i += 2
             continue
-        j += 1
-    trailing = len(line) - len(line.rstrip("\\"))
-    continued = quote is None and trailing % 2 == 1  # an unescaped trailing backslash
-    return quote, continued or quote is not None, markers
-
-
-def _strip_heredocs(command: str) -> str:
-    """Drop heredoc bodies: their lines are data, not commands.
-
-    One linear pass tracks quoting across lines, so a ``<<`` inside a string is
-    text, and an opener takes effect only where its command line ends (after a
-    multi-line quote or a backslash continuation). An unterminated heredoc keeps
-    the rest of the command as commands (fail closed).
-    """
-    lines = command.split("\n")
-    out: list[str] = []
-    pending: list[tuple[str, bool]] = []
-    quote: str | None = None
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        out.append(line)
+        elif ch == "#" and (i == 0 or command[i - 1] in _WORD_START):
+            end = command.find("\n", i)
+            i = n if end < 0 else end  # keep the newline itself
+            continue
+        elif ch == "$" and command.startswith("'", i + 1):
+            j = i + 2
+            while j < n and command[j] != "'":
+                j += 2 if command[j] == "\\" else 1
+            if j >= n:  # unterminated: leave it for the quote-closing retry
+                out.append(command[i:])
+                break
+            out.append("_ansi_c_string_")
+            i = j + 1
+            continue
+        else:
+            if ch in "'\"":
+                quote = ch
+            out.append(ch)
         i += 1
-        quote, continued, markers = _scan_line(line, quote)
-        pending.extend(markers)
-        if continued or not pending:
-            continue
-        for word, dash in pending:
-            end = i
-            while end < len(lines):
-                candidate = lines[end].lstrip("\t") if dash else lines[end]
-                if candidate.strip() == word:
-                    break
-                end += 1
-            if end >= len(lines):
-                return "\n".join(out + lines[i:])  # unterminated: keep the rest
-            i = end + 1  # skip the body and its terminator
-        pending = []
-    return "\n".join(out)
+    return "".join(out)
 
 
 def _lex(command: str, *, powershell: bool) -> list[str]:
     """Tokenize with operators split out and quotes respected; [] if unparsable."""
+    if not powershell:
+        command = _prepare_posix(command)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
+    lexer.commenters = ""  # POSIX comments are removed above; PowerShell's stay words
     if powershell:
         lexer.escape = ""  # backslash is a path separator, not an escape
     try:
@@ -256,6 +238,7 @@ def _lex(command: str, *, powershell: bool) -> list[str]:
         retry = shlex.shlex(command + suffix, posix=True, punctuation_chars=";&|<>\n")
         retry.whitespace = " \t\r"
         retry.whitespace_split = True
+        retry.commenters = ""
         if powershell:
             retry.escape = ""
         try:
@@ -340,7 +323,7 @@ def write_targets(command: str, *, powershell: bool = False) -> list[str]:
     """
     if not command or not isinstance(command, str):
         return []
-    tokens = _lex(_strip_heredocs(command), powershell=powershell)
+    tokens = _lex(command, powershell=powershell)
     found: list[str] = []
     # Every directory the remaining commands might run in, relative to the
     # start ("" = the starting directory). A `cd` followed by `&&`, `;` or a
