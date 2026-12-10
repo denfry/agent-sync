@@ -155,8 +155,22 @@ def test_quote_on_one_line_cannot_hide_another(command, expected):
         ('"`"" ; Remove-Item locked.py', ["locked.py"]),  # backtick-escaped quote
         ("'it''s' ; Remove-Item locked.py", ["locked.py"]),  # doubled quote
         ("Set-Content -Path 'C:\\a b\\x.py' -Value 1", ["C:\\a b\\x.py"]),
-        ("Set-Content a.py 1 # Remove-Item b.py", ["a.py"]),  # comment is not a command
+        ("Set-Content a.py 1 # Remove-Item b.py", ["a.py"]),
+        ("`' ; Remove-Item locked.py ; '", ["locked.py"]),  # escaped quote outside a string
+        ("\u2018x\u2019 ; Remove-Item locked.py", ["locked.py"]),  # typographic quotes
+        ('"$(Get-Date "x")" ; Remove-Item locked.py', ["locked.py"]),  # subexpression
+        ("\"a\u201d ; Remove-Item locked.py ; \"", ["locked.py"]),  # mixed quote kinds
+        ("Set-Content \"it's.py\" 1", ["it's.py"]),  # quote kept inside the path
     ],
 )
 def test_powershell_quoting_and_comments(command, expected):
-    assert write_targets(command, powershell=True) == expected
+    # The quotes-ignored reading may add stray fragments (e.g. a path cut at a
+    # space): they can only cause a spurious block. What matters is that every
+    # real target is present.
+    found = write_targets(command, powershell=True)
+    assert set(expected) <= set(found), found
+
+
+def test_deep_powershell_nesting_does_not_crash():
+    command = '"$(' * 3000 + "; Remove-Item locked.py"
+    assert "locked.py" in write_targets(command, powershell=True)

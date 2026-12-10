@@ -218,52 +218,88 @@ def _prepare_posix(command: str) -> str:
 
 
 _PS_WORD_START = " \t\n;&|(){}"
+# PowerShell also accepts typographic quotes as string delimiters.
+_PS_SINGLE = "'\u2018\u2019\u201a\u201b"
+_PS_DOUBLE = '"\u201c\u201d\u201e'
+_PS_QUOTES = _PS_SINGLE + _PS_DOUBLE
 
 
-def _ps_string(body: str) -> str:
-    """A PowerShell string's text as one unambiguous double-quoted shlex word."""
-    return '"' + body.replace('"', "").replace("'", "") + '"'
+def _shlex_word(text: str) -> str:
+    """*text* as one word that ``shlex`` (POSIX, no escape char) reads back verbatim."""
+    return "'" + text.replace("'", "'\"'\"'") + "'"
+
+
+def _ps_read_string(command: str, i: int) -> tuple[str, int] | None:
+    """Read the PowerShell string opening at *i*: (its text, index after it).
+
+    Handles doubled quotes, backtick escapes and ``$( ... )`` subexpressions
+    (whose own strings do not end the outer one). ``None`` if unterminated.
+    """
+    single = command[i] in _PS_SINGLE
+    closers = _PS_SINGLE if single else _PS_DOUBLE
+    body: list[str] = []
+    depth = 0
+    j, n = i + 1, len(command)
+    while j < n:
+        c = command[j]
+        if not single and c == "`" and j + 1 < n:
+            body.append(command[j + 1])
+            j += 2
+            continue
+        if not single and command.startswith("$(", j):
+            depth += 1
+            body.append("$(")
+            j += 2
+            continue
+        if depth:
+            if c in _PS_QUOTES:  # a nested string inside the subexpression
+                inner = _ps_read_string(command, j)
+                if inner is None:
+                    return None
+                body.append(inner[0])
+                j = inner[1]
+                continue
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            body.append(c)
+            j += 1
+            continue
+        if c in closers:
+            if j + 1 < n and command[j + 1] in closers:  # doubled quote
+                body.append(c)
+                j += 2
+                continue
+            return "".join(body), j + 1
+        body.append(c)
+        j += 1
+    return None
 
 
 def _prepare_powershell(command: str) -> str:
     """Rewrite PowerShell quoting and comments into what ``shlex`` reads the same way.
 
-    PowerShell escapes a quote by doubling it (``'it''s'``, or two double quotes inside a double-quoted string)
-    or with a backtick (``"`""``), and comments with ``#`` / ``<# ... #>``;
-    ``shlex`` knows none of these, and a mismatch could let a stray quote hide
-    a later command. Strings are re-emitted as plain double-quoted words (with
-    any quote characters inside dropped), comments are removed (newlines
-    kept), and a backtick outside quotes escapes the next character. Linear.
-    An unterminated string is left as is for the quote-closing retry.
+    Strings (with doubled quotes, backtick escapes, typographic quotes and
+    ``$( ... )`` subexpressions) become single words that ``shlex`` reads back
+    verbatim; ``#`` and ``<# ... #>`` comments are removed with their newlines
+    kept; a backtick outside a string escapes the next character, which is
+    emitted quoted so it can never act as a quote or operator. Linear apart
+    from nesting. An unterminated string is left raw for the closing retry;
+    :func:`write_targets` also reads the command with quotes ignored, so
+    nothing a string-modelling mistake swallows goes unchecked.
     """
     out: list[str] = []
     i, n = 0, len(command)
     while i < n:
         ch = command[i]
-        if ch in "'\"":
-            body: list[str] = []
-            j = i + 1
-            closed = False
-            while j < n:
-                c = command[j]
-                if ch == '"' and c == "`" and j + 1 < n:
-                    body.append(command[j + 1])
-                    j += 2
-                    continue
-                if c == ch:
-                    if j + 1 < n and command[j + 1] == ch:  # doubled quote
-                        body.append(c)
-                        j += 2
-                        continue
-                    closed = True
-                    break
-                body.append(c)
-                j += 1
-            if not closed:
+        if ch in _PS_QUOTES:
+            read = _ps_read_string(command, i)
+            if read is None:
                 out.append(command[i:])
                 break
-            out.append(_ps_string("".join(body)))
-            i = j + 1
+            out.append(_shlex_word(read[0]))
+            i = read[1]
             continue
         if command.startswith("<#", i):
             end = command.find("#>", i + 2)
@@ -276,7 +312,7 @@ def _prepare_powershell(command: str) -> str:
             continue
         if ch == "`" and i + 1 < n:
             nxt = command[i + 1]
-            out.append(" " if nxt == "\n" else nxt)  # backtick-newline continues the line
+            out.append(" " if nxt == "\n" else _shlex_word(nxt))
             i += 2
             continue
         out.append(ch)
@@ -284,9 +320,18 @@ def _prepare_powershell(command: str) -> str:
     return "".join(out)
 
 
-def _lex(command: str, *, powershell: bool) -> list[str]:
+def _ps_quotes_ignored(command: str) -> str:
+    """The command with every quote character blanked and backticks dropped."""
+    return command.translate({ord(q): " " for q in _PS_QUOTES} | {ord("`"): None})
+
+
+def _lex(command: str, *, powershell: bool, prepare: bool = True) -> list[str]:
     """Tokenize with operators split out and quotes respected; [] if unparsable."""
-    command = _prepare_powershell(command) if powershell else _prepare_posix(command)
+    if prepare:
+        try:
+            command = _prepare_powershell(command) if powershell else _prepare_posix(command)
+        except RecursionError:
+            pass  # absurdly deep nesting: lex it raw; never let the hook crash open
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
@@ -400,6 +445,12 @@ def write_targets(command: str, *, powershell: bool = False) -> list[str]:
         by_line.extend(_lex(line, powershell=powershell))
         by_line.append("\n")
     found = _targets(whole, powershell=powershell) + _targets(by_line, powershell=powershell)
+    if powershell:
+        # PowerShell strings have more rules than are modelled above; a third
+        # reading with quotes ignored leaves no string to hide a command in.
+        # Comments are kept as words there (blocking, not hiding).
+        raw = _lex(_ps_quotes_ignored(command), powershell=True, prepare=False)
+        found += _targets(raw, powershell=True)
     seen: set[str] = set()
     unique: list[str] = []
     for target in found:
