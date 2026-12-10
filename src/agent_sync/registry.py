@@ -27,7 +27,7 @@ from pathlib import Path
 
 from . import db, paths
 from .errors import NotFound, UsageError
-from .models import AGENT_ACTIVE, OPERATOR_ID, Agent, Message
+from .models import AGENT_ACTIVE, AGENT_STATUSES, OPERATOR_ID, Agent, Message
 
 REGISTRY_FILENAME = "registry.sqlite"
 
@@ -174,7 +174,12 @@ def list_projects(
         root = row["project_root"]
         if root == current and not include_current:
             continue
-        live = _live_status(row["status"], row["last_seen"])
+        # Another project's agent wrote this row: only known statuses pass.
+        stored = row["status"] if row["status"] in AGENT_STATUSES else "unknown"
+        try:
+            live = _live_status(stored, row["last_seen"])
+        except (TypeError, ValueError):
+            continue  # malformed timestamp: skip the row
         if not include_inactive and live != AGENT_ACTIVE:
             continue
         project = projects.setdefault(

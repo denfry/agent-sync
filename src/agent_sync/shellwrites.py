@@ -155,26 +155,50 @@ def _powershell_targets(words: list[str]) -> list[str]:
     return [target] if target else []
 
 
-_HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 _CD_COMMANDS = {"cd", "pushd", "popd", "chdir", "set-location", "sl", "push-location"}
 _DEVICE_TARGETS = {"$null", "nul"}
 
 
+def _heredoc_markers(line: str) -> list[tuple[str, bool]]:
+    """Heredoc terminators opened on *line*, found with the quote-aware lexer.
+
+    A ``<<`` inside quotes lexes as part of a word, so ``echo "<<EOF"`` opens
+    nothing. Lines that do not lex (e.g. a quote continuing onto the next line)
+    open nothing either, which keeps every following line visible as commands.
+    """
+    tokens = _lex(line, powershell=False)
+    markers: list[tuple[str, bool]] = []
+    for i, token in enumerate(tokens[:-1]):
+        if token in ("<<", "<<-"):
+            word = tokens[i + 1]
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word):
+                markers.append((word, token == "<<-"))
+    return markers
+
+
 def _strip_heredocs(command: str) -> str:
-    """Drop heredoc bodies: their lines are data, not commands."""
+    """Drop heredoc bodies: their lines are data, not commands.
+
+    Fails closed: if a heredoc is never terminated, the lines after it are kept
+    and parsed as commands rather than silently ignored.
+    """
+    lines = command.split("\n")
     out: list[str] = []
-    pending: list[tuple[str, bool]] = []  # (terminator, strip leading tabs)
-    for line in command.split("\n"):
-        if pending:
-            word, dash = pending[0]
-            if (line.lstrip("\t") if dash else line).strip() == word:
-                pending.pop(0)
-            continue
+    i = 0
+    while i < len(lines):
+        line = lines[i]
         out.append(line)
-        for match in _HEREDOC.finditer(line):
-            if line[max(0, match.start() - 1):match.start()] == "<":
-                continue  # `<<<` here-string, not a heredoc
-            pending.append((match.group(3), match.group(1) == "-"))
+        i += 1
+        for word, dash in _heredoc_markers(line):
+            end = i
+            while end < len(lines):
+                candidate = lines[end].lstrip("\t") if dash else lines[end]
+                if candidate.strip() == word:
+                    break
+                end += 1
+            if end >= len(lines):
+                return "\n".join(out + lines[i:])  # unterminated: keep the rest
+            i = end + 1  # skip the body and its terminator
     return "\n".join(out)
 
 
@@ -240,23 +264,38 @@ def _is_absolute(target: str) -> bool:
     return target.startswith(("/", "\\", "~")) or bool(re.match(r"^[A-Za-z]:[\\/]", target))
 
 
+def _next_dir(current: str | None, words: list[str]) -> str | None:
+    """Directory after a ``cd``-like command, or ``None`` if it can't be known."""
+    args = [w for w in words[1:] if not w.startswith("-")]
+    if words[0].lower() in ("popd",) or len(args) != 1:
+        return None
+    target = args[0].replace("\\", "/")
+    if not _usable(target) or target.startswith("~"):
+        return None
+    if _is_absolute(target) or not current:
+        return target
+    return f"{current.rstrip('/')}/{target}"
+
+
 def write_targets(command: str, *, powershell: bool = False) -> list[str]:
     """Return the file paths *command* appears to write, in order, de-duplicated.
 
-    After a directory change (``cd``, ``Set-Location``...) relative targets are
-    dropped: they would be resolved against the wrong directory.
+    After a directory change (``cd src``, ``Set-Location sub``) later relative
+    targets are joined onto that directory. When the new directory cannot be
+    known (``cd`` alone, ``cd -``, ``popd``, variables) relative targets are kept
+    as they are, so a write is still checked rather than silently skipped.
     """
     if not command or not isinstance(command, str):
         return []
     tokens = _lex(_strip_heredocs(command), powershell=powershell)
     found: list[str] = []
-    moved = False
+    cd_dir: str | None = None  # known directory change, relative to the start
     for words, redirects in _segments(tokens):
         targets = list(redirects)
         stripped = _strip_prefixes(words)
         if stripped:
             if stripped[0].lower() in _CD_COMMANDS:
-                moved = True
+                cd_dir = _next_dir(cd_dir, stripped)
                 continue
             if powershell:
                 ps = _powershell_targets(stripped)
@@ -265,8 +304,8 @@ def write_targets(command: str, *, powershell: bool = False) -> list[str]:
             else:
                 targets.extend(_posix_targets(stripped))
         for target in targets:
-            if moved and not _is_absolute(target):
-                continue
+            if cd_dir and not _is_absolute(target):
+                target = f"{cd_dir.rstrip('/')}/{target}"
             found.append(target)
     seen: set[str] = set()
     unique: list[str] = []

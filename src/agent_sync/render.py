@@ -266,7 +266,7 @@ def render_projects(projects: list) -> str:
         )
         for agent in project.agents:
             role = f" — {_short(agent.role, 60)}" if agent.role else ""
-            lines.append(f"  - {_short(agent.name, 60)} [{agent.status}]{role}")
+            lines.append(f"  - {_short(agent.name, 60)} [{_short(agent.status, 12)}]{role}")
     return _frame("\n".join(lines))
 
 

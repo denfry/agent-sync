@@ -267,3 +267,11 @@ def test_session_end_auto_release_deletes_rows(conn, make_agent, monkeypatch):
     monkeypatch.setenv("AGENT_SYNC_AUTO_RELEASE_LOCKS", "1")
     hooks.hook_session_end({}, conn=conn)
     assert locks.list_locks(conn, include_expired=True) == []
+
+
+def test_cd_then_relative_write_hits_the_lock(conn, repo, make_agent, monkeypatch):
+    make_agent("agent-a")
+    locks.acquire_lock(conn, "agent-a", "src/x.py")
+    monkeypatch.setenv("AGENT_SYNC_ID", "agent-b")
+    payload = _bash("cd src && sed -i 's/a/b/' x.py", cwd=str(repo))
+    assert hooks.hook_pre_tool_use(payload, conn=conn) == 2

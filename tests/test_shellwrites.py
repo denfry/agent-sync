@@ -25,7 +25,11 @@ from agent_sync.shellwrites import write_targets
         ("cp src/a.py dst/a.py", ["dst/a.py"]),
         ("touch new.txt", ["new.txt"]),
         ("dd if=/dev/zero of=disk.img bs=1", ["disk.img"]),
-        ("cd src && echo x > a.py; ls", []),  # relative after cd: unknown dir
+        ("cd src && echo x > a.py; ls", ["src/a.py"]),
+        ("cd src && cd lib && rm x.py", ["src/lib/x.py"]),
+        ("cd && rm x.py", ["x.py"]),  # unknown dir: still checked, not skipped
+        ("echo \"<<EOF\"\nrm locked.py", ["locked.py"]),  # quoted << is not a heredoc
+        ("cat <<EOF\nrm a.py", ["a.py"]),  # unterminated heredoc: fail closed
         ("cd src && echo x > /abs/a.py", ["/abs/a.py"]),
         ("echo x > a.py\nrm b.py", ["a.py", "b.py"]),
         ("sed -ni 's/a/b/p' f.txt", ["f.txt"]),
@@ -79,7 +83,7 @@ def test_commands_without_detectable_writes(command):
         ("echo x > out.txt", ["out.txt"]),
         ("Set-Content -Path src\\a.py -Value x", ["src\\a.py"]),
         ("Remove-Item C:\\proj\\a.py", ["C:\\proj\\a.py"]),
-        ("Set-Location sub; Set-Content a.py x", []),
+        ("Set-Location sub; Set-Content a.py x", ["sub/a.py"]),
         ("Get-ChildItem", []),
         ("Get-Content a.txt", []),
     ],
