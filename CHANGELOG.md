@@ -8,6 +8,110 @@ not edit them by hand.
 
 <!-- version list -->
 
+## v0.5.0 (2026-12-10)
+
+### Bug Fixes
+
+- Address review findings in shell parsing, MCP identity and cross-project trust
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **hooks**: Understand Git Bash drive paths on Windows; show presence in console
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **install**: Never run executables from the repo or follow symlinks out of it
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **install**: Pin hooks to the installing environment and write settings safely
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **security**: Apply a heredoc opener where its command line ends
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **security**: Close shell-parse bypasses and sanitize remote status
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **security**: Linear heredoc scan and fail-closed lexing of unclosed quotes
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **security**: Model comments inside PowerShell subexpressions; never narrow cd in the
+  quotes-ignored reading ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **security**: Model PowerShell strings fully and add a quotes-ignored reading
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **security**: Read shell commands line by line too; parse PowerShell quoting
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **security**: Stop stripping heredoc bodies; handle ANSI-C quotes and comments
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **security**: Track quote state across lines and cd control flow in shell parsing
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+### Continuous Integration
+
+- Bump actions/checkout from 6.0.3 to 7.0.1 ([#14](https://github.com/denfry/agent-sync/pull/14),
+  [`2d76f9b`](https://github.com/denfry/agent-sync/commit/2d76f9b3057704a8be56592c393bb7d8f8f8f7f0))
+
+- Bump actions/setup-python from 6.2.0 to 7.0.0
+  ([#13](https://github.com/denfry/agent-sync/pull/13),
+  [`8bb570e`](https://github.com/denfry/agent-sync/commit/8bb570e31d59b1c8624ade6325dd721f1f704ffe))
+
+- Bump pypa/gh-action-pypi-publish from 1.14.0 to 1.14.1
+  ([#12](https://github.com/denfry/agent-sync/pull/12),
+  [`0c22f64`](https://github.com/denfry/agent-sync/commit/0c22f646830e79f2171aad9dd6916f44f6fcdec4))
+
+- Bump python-semantic-release/publish-action from 10.5.3 to 10.6.1
+  ([#10](https://github.com/denfry/agent-sync/pull/10),
+  [`3305605`](https://github.com/denfry/agent-sync/commit/3305605da50e8fe8c8ee4df84a81b252658e0daf))
+
+- Bump python-semantic-release/python-semantic-release
+  ([#11](https://github.com/denfry/agent-sync/pull/11),
+  [`d7ea8b5`](https://github.com/denfry/agent-sync/commit/d7ea8b5c5838ce9526609288c6fb18b190695ed8))
+
+### Documentation
+
+- Document install/doctor, MCP server, cross-project awareness, leases and presence
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+### Features
+
+- Install/doctor, shell-aware locks, leases, MCP server and cross-project awareness
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- Shell-aware lock enforcement, lock leases, richer presence, cross-project registry
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **cli**: Built-in install, uninstall and doctor with bundled skill
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+- **mcp**: Stdio MCP server exposing coordination as tools
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+### Performance Improvements
+
+- **shell**: Lex the command prefix only on lines that contain <<
+  ([#15](https://github.com/denfry/agent-sync/pull/15),
+  [`5175d89`](https://github.com/denfry/agent-sync/commit/5175d89658ec63d83b749d58d8c9d01ceed45328))
+
+
 ## v0.4.0 (2026-06-16)
 
 ### Bug Fixes
