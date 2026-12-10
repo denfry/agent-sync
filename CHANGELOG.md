@@ -8,6 +8,15 @@ not edit them by hand.
 
 <!-- version list -->
 
+## v0.5.1 (2026-12-10)
+
+### Bug Fixes
+
+- **doctor**: Recognise the skill installed by a Claude Code plugin
+  ([#16](https://github.com/denfry/agent-sync/pull/16),
+  [`e0555dc`](https://github.com/denfry/agent-sync/commit/e0555dc55984d3b7b8042a1f1c74e026fbf49853))
+
+
 ## v0.5.0 (2026-12-10)
 
 ### Bug Fixes
