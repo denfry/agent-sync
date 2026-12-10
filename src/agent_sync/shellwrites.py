@@ -159,50 +159,72 @@ _CD_COMMANDS = {"cd", "pushd", "popd", "chdir", "set-location", "sl", "push-loca
 _DEVICE_TARGETS = {"$null", "nul"}
 
 
-def _heredoc_markers(tokens: list[str]) -> list[tuple[str, bool]]:
-    """Heredoc terminators opened in a token stream (``<<`` / ``<<-`` operators)."""
+_HEREDOC_WORD = re.compile(r"(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+
+
+def _scan_line(line: str, quote: str | None) -> tuple[str | None, bool, list[tuple[str, bool]]]:
+    """Scan one line with POSIX quoting carried over from the previous line.
+
+    Returns ``(quote state at end of line, command line continues on the next
+    line, heredoc openers found outside quotes)``. Linear in the line length.
+    """
     markers: list[tuple[str, bool]] = []
-    for i, token in enumerate(tokens[:-1]):
-        if token in ("<<", "<<-"):
-            word = tokens[i + 1]
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word):
-                markers.append((word, token == "<<-"))
-    return markers
+    j = 0
+    n = len(line)
+    while j < n:
+        ch = line[j]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+        elif quote == '"':
+            if ch == "\\":
+                j += 1  # escaped character inside double quotes
+            elif ch == '"':
+                quote = None
+        elif ch == "\\":
+            j += 1  # escaped character
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "#" and (j == 0 or line[j - 1] in " \t;&|"):
+            break  # comment to end of line
+        elif line.startswith("<<", j) and not line.startswith("<<<", j) and (
+            j == 0 or line[j - 1] != "<"
+        ):
+            match = _HEREDOC_WORD.match(line, j + 2)
+            if match:
+                markers.append((match.group(3), match.group(1) == "-"))
+                j = match.end()
+                continue
+            j += 2
+            continue
+        j += 1
+    trailing = len(line) - len(line.rstrip("\\"))
+    continued = quote is None and trailing % 2 == 1  # an unescaped trailing backslash
+    return quote, continued or quote is not None, markers
 
 
 def _strip_heredocs(command: str) -> str:
     """Drop heredoc bodies: their lines are data, not commands.
 
-    Openers are found by lexing *everything kept so far*, so quote state carries
-    across lines: a ``<<EOF`` that sits inside a string opened on an earlier
-    line is text, not a heredoc. If the text so far does not lex (an open
-    quote), nothing is treated as a heredoc. An unterminated heredoc keeps the
-    rest of the command. Both cases fail closed: more lines get checked.
+    One linear pass tracks quoting across lines, so a ``<<`` inside a string is
+    text, and an opener takes effect only where its command line ends (after a
+    multi-line quote or a backslash continuation). An unterminated heredoc keeps
+    the rest of the command as commands (fail closed).
     """
-    if len(command) > _MAX_HEREDOC_SCAN:
-        return command  # too large to scan cheaply: keep every line (fail closed)
     lines = command.split("\n")
     out: list[str] = []
-    consumed = 0  # heredoc openers already handled
-    unbalanced = False  # the text kept so far did not lex (an open quote)
+    pending: list[tuple[str, bool]] = []
+    quote: str | None = None
     i = 0
     while i < len(lines):
-        out.append(lines[i])
+        line = lines[i]
+        out.append(line)
         i += 1
-        # Re-lex when this line may open a heredoc, and on every line while a
-        # quote is open: an opener seen inside an unfinished command line only
-        # takes effect on the line where that command line ends, which may hold
-        # no << of its own.
-        if "<<" not in out[-1] and not unbalanced:
+        quote, continued, markers = _scan_line(line, quote)
+        pending.extend(markers)
+        if continued or not pending:
             continue
-        tokens = _lex_strict("\n".join(out))
-        if tokens is None:
-            unbalanced = True
-            continue
-        unbalanced = False
-        markers = _heredoc_markers(tokens)
-        for word, dash in markers[consumed:]:
-            consumed += 1
+        for word, dash in pending:
             end = i
             while end < len(lines):
                 candidate = lines[end].lstrip("\t") if dash else lines[end]
@@ -212,22 +234,8 @@ def _strip_heredocs(command: str) -> str:
             if end >= len(lines):
                 return "\n".join(out + lines[i:])  # unterminated: keep the rest
             i = end + 1  # skip the body and its terminator
+        pending = []
     return "\n".join(out)
-
-
-# Commands longer than this skip heredoc stripping entirely (kept as commands).
-_MAX_HEREDOC_SCAN = 200_000
-
-
-def _lex_strict(text: str) -> list[str] | None:
-    """Like :func:`_lex` for POSIX shells, but ``None`` when *text* does not lex."""
-    lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|<>\n")
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
-    try:
-        return list(lexer)
-    except ValueError:
-        return None
 
 
 def _lex(command: str, *, powershell: bool) -> list[str]:
@@ -239,8 +247,22 @@ def _lex(command: str, *, powershell: bool) -> list[str]:
         lexer.escape = ""  # backslash is a path separator, not an escape
     try:
         return list(lexer)
-    except ValueError:  # unbalanced quotes etc.: give up rather than guess
-        return []
+    except ValueError:
+        pass
+    # An unterminated quote must not hide the complete commands before it
+    # (`rm locked.py; echo '` still runs the rm). Close it and lex again; the
+    # dangling text becomes one harmless word.
+    for suffix in ("'", '"', "\"'", "'\""):
+        retry = shlex.shlex(command + suffix, posix=True, punctuation_chars=";&|<>\n")
+        retry.whitespace = " \t\r"
+        retry.whitespace_split = True
+        if powershell:
+            retry.escape = ""
+        try:
+            return list(retry)
+        except ValueError:
+            continue
+    return []
 
 
 def _is_operator(token: str) -> bool:

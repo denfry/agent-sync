@@ -28,7 +28,11 @@ from agent_sync.shellwrites import write_targets
         ("cd src && echo x > a.py; ls", ["src/a.py"]),
         ("cd src && cd lib && rm x.py", ["src/lib/x.py"]),
         ("cd && rm x.py", ["x.py"]),  # unknown dir: still checked, not skipped
-        ("cd src || rm x.py", ["x.py", "src/x.py"]),  # cd may have failed: check both
+        ("cd src || rm x.py", ["x.py", "src/x.py"]),
+        ("rm locked.py; echo 'dangling", ["locked.py"]),  # unclosed quote later on
+        ("cat <<-EOF > out.txt\n\trm a.py\n\tEOF\nrm b.py", ["out.txt", "b.py"]),
+        ("echo x \\\n<<EOF\nrm a.py\nEOF\nrm b.py", ["b.py"]),  # continuation line
+        ("echo '<<EOF'\nrm a.py", ["a.py"]),  # cd may have failed: check both
         ("cd src | true; rm x.py", ["x.py", "src/x.py"]),  # pipeline cd runs in a subshell
         ("echo \"\n<<EOF\"\nrm locked.py", ["locked.py"]),  # << inside a multi-line string
         # Opener on a line with an open quote takes effect where the command line
@@ -113,4 +117,13 @@ def test_parser_stays_fast_on_long_commands():
     command = "\n".join(f"echo {i} > f{i}.txt" for i in range(2000))
     started = time.perf_counter()
     assert len(write_targets(command)) == 2000
+    assert time.perf_counter() - started < 2.0
+
+
+def test_parser_is_linear_with_an_unbalanced_quote():
+    import time
+
+    command = "echo '\n" + "\n".join(f"x{i} <<E{i}" for i in range(5000)) + "\nrm locked.py"
+    started = time.perf_counter()
+    write_targets(command)
     assert time.perf_counter() - started < 2.0
