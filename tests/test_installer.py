@@ -185,3 +185,29 @@ def test_doctor_does_not_create_the_database(target, capsys):
     assert not (target / ".claude" / "coordination" / "state.sqlite").exists()
     checks = {c["name"]: c["level"] for c in json.loads(capsys.readouterr().out)}
     assert checks["database"] == "warn"
+
+
+def _fake_plugin(tmp_path, monkeypatch, text):
+    install = tmp_path / "plugin-cache" / "agent-sync" / "1"
+    install.mkdir(parents=True)
+    (install / "SKILL.md").write_text(text, encoding="utf-8")
+    record = tmp_path / "installed_plugins.json"
+    record.write_text(json.dumps(
+        {"version": 2, "plugins": {"agent-sync@m": [{"installPath": str(install)}]}}
+    ), encoding="utf-8")
+    monkeypatch.setattr(installer, "installed_plugins_file", lambda: record)
+
+
+def test_doctor_accepts_the_skill_from_a_plugin(target, tmp_path, monkeypatch, capsys):
+    _fake_plugin(tmp_path, monkeypatch, installer.bundled_skill_text())
+    cli.main(["doctor", "--target", str(target), "--json"])
+    checks = {c["name"]: c for c in json.loads(capsys.readouterr().out)}
+    assert checks["skill"]["level"] == "ok"
+    assert "plugin" in checks["skill"]["detail"]
+
+
+def test_doctor_flags_a_stale_plugin_skill(target, tmp_path, monkeypatch, capsys):
+    _fake_plugin(tmp_path, monkeypatch, "old skill")
+    cli.main(["doctor", "--target", str(target), "--json"])
+    checks = {c["name"]: c for c in json.loads(capsys.readouterr().out)}
+    assert checks["skill"]["level"] == "warn"

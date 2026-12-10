@@ -72,3 +72,11 @@ def age_agent(conn):
             )
 
     return _age
+
+
+@pytest.fixture(autouse=True)
+def _no_real_plugins(tmp_path, monkeypatch):
+    """Doctor must not see the developer's real Claude Code plugins."""
+    from agent_sync import installer
+
+    monkeypatch.setattr(installer, "installed_plugins_file", lambda: tmp_path / "no-plugins.json")

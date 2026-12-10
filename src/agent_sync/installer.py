@@ -363,6 +363,34 @@ class Report:
         return any(c.level == FAIL for c in self.checks)
 
 
+def installed_plugins_file() -> Path:
+    """Claude Code's record of installed plugins."""
+    return Path.home() / ".claude" / "plugins" / "installed_plugins.json"
+
+
+def plugin_skill() -> Path | None:
+    """SKILL.md of an installed ``agent-sync`` Claude Code plugin, if any."""
+    try:
+        data = json.loads(installed_plugins_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    plugins = data.get("plugins", data) if isinstance(data, dict) else {}
+    if not isinstance(plugins, dict):
+        return None
+    for key, entries in plugins.items():
+        if not str(key).startswith("agent-sync@"):
+            continue
+        for entry in entries if isinstance(entries, list) else [entries]:
+            base = entry.get("installPath") if isinstance(entry, dict) else None
+            if not isinstance(base, str):
+                continue
+            for candidate in (Path(base) / "SKILL.md",
+                              Path(base) / "skills" / "agent-sync" / "SKILL.md"):
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
 def user_settings_file() -> Path:
     """Claude Code's per-user settings, which also apply to every project."""
     return Path.home() / ".claude" / "settings.json"
@@ -504,7 +532,15 @@ def doctor(root: Path) -> Report:
 
     # skill
     installed = skill_path(root)
-    if not installed.exists():
+    plugin = plugin_skill()
+    if not installed.exists() and plugin is not None:
+        if plugin.read_text(encoding="utf-8") == bundled_skill_text():
+            report.add("skill", OK, f"{plugin} (Claude Code plugin)")
+        else:
+            report.add("skill", WARN, f"plugin copy {plugin} differs from this version",
+                       "run `claude plugin update agent-sync@<marketplace>`, or "
+                       "`agent-sync install` for a copy in this repo")
+    elif not installed.exists():
         report.add("skill", WARN, "not installed in this repo", "run `agent-sync install`")
     elif installed.read_text(encoding="utf-8") != bundled_skill_text():
         report.add("skill", WARN, f"{installed} differs from this version",
