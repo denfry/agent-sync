@@ -43,17 +43,16 @@ A `register` once per session just gives you a friendly name and role. Run
 `agent-sync whoami` any time to confirm which id you are acting as and how it was
 resolved.
 
-> **Fanning out parallel subagents?** Subagents spawned from one session inherit
-> the *same* `CLAUDE_CODE_SESSION_ID`, so by default they collapse into a single
-> agent and their locks are **not** exclusive of each other. If you dispatch
-> parallel subagents that lock/edit files, give **each one a distinct**
-> `AGENT_SYNC_ID`:
-> - Set it once at the top of each subagent: `export AGENT_SYNC_ID=sub-frontend`.
->   If your shell does not persist env between commands, prefix **every** call
->   instead: `AGENT_SYNC_ID=sub-frontend agent-sync lock ...`.
-> - Each subagent can run `agent-sync whoami` first to verify it is a *distinct*
->   agent (the `resolved via` line should say `AGENT_SYNC_ID env var`). If two
->   subagents show the same id, their locks will not protect them from each other.
+> **Fanning out parallel subagents?** Each subagent is its own agent, so its locks
+> also block its siblings and you. Your locks do not block your subagents. Tell
+> subagents that edit shared files to lock them first.
+>
+> **Are you a subagent?** Run agent-sync in Bash, not PowerShell. Your shell only
+> knows the parent session's id, so the hook stops your first `agent-sync lock` (or
+> `unlock`, `renew`, `append`, `claim-*`) and prints it again with your own
+> `AGENT_SYNC_ID`. Run the printed command and use that id for every later call:
+> `AGENT_SYNC_ID=<printed id> agent-sync ...`. If you make up an id, the hook will
+> block you from the files you locked.
 
 ## Current coordination state
 

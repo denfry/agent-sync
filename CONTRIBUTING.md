@@ -58,6 +58,7 @@ src/agent_sync/
   git_utils.py  best-effort git info (never raises)
   render.py     verbose + compact status renderers
   shellwrites.py best-effort write-target detection for shell commands
+  clicalls.py   finds agent-sync calls a subagent makes without its own id
   registry.py   per-user cross-project presence registry + cross-project send
   hooks.py      Claude Code hook handlers
   installer.py  install / uninstall / doctor (bundles skill/SKILL.md)

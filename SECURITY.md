@@ -20,8 +20,9 @@ parties, and it does **not** authenticate agents.
 
 - **Identity is asserted, not verified.** An agent's id comes from the
   `AGENT_SYNC_ID` environment variable, else a hash of the Claude Code session
-  id, else a per-repo file. Any local process can set `AGENT_SYNC_ID` to any
-  value and thereby *act as* any agent.
+  id (plus the `agent_id` when a hook fires inside a subagent), else a per-repo
+  file. Any local process can set `AGENT_SYNC_ID` to any value and thereby
+  *act as* any agent.
 - **Ownership checks prevent accidents, not attacks.** Task ownership, lock
   ownership, and owner-only unlock stop two cooperating sessions from clobbering
   each other. They do **not** stop a process that deliberately spoofs an id,

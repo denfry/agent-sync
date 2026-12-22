@@ -38,6 +38,7 @@ HOOK_EVENTS: dict[str, tuple[str, str]] = {
     "PreToolUse": (HOOK_TOOL_MATCHER, "pre-tool-use"),
     "PostToolUse": (HOOK_TOOL_MATCHER, "post-tool-use"),
     "Stop": ("", "stop"),
+    "SubagentStop": ("", "subagent-stop"),
     "SessionEnd": ("", "session-end"),
 }
 

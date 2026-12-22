@@ -45,6 +45,17 @@
         ]
       }
     ],
+    "SubagentStop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python .claude/skills/agent-sync/scripts/agent-sync hook subagent-stop"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "matcher": "",

@@ -34,6 +34,7 @@ HOOK_EVENTS = {
     "PreToolUse": ("Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell", "agent-sync hook pre-tool-use"),
     "PostToolUse": ("Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell", "agent-sync hook post-tool-use"),
     "Stop": ("", "agent-sync hook stop"),
+    "SubagentStop": ("", "agent-sync hook subagent-stop"),
     "SessionEnd": ("", "agent-sync hook session-end"),
 }
 

@@ -313,8 +313,34 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
 
 
 # --- agent identity ---------------------------------------------------------
+SUBAGENT_MARKER = "--sub--"
+
+
+def is_subagent_id(agent_id: str) -> bool:
+    """Return True if *agent_id* was derived for a Claude Code subagent."""
+    return SUBAGENT_MARKER in agent_id
+
+
+def subagent_ids_for_session(
+    conn: sqlite3.Connection, session_id: str
+) -> list[str]:
+    """Return the ids of all recorded subagents of the session *session_id*."""
+    sid = session_id.strip()
+    if not sid:
+        return []
+    parent_digest = hashlib.sha1(sid.encode("utf-8")).hexdigest()[:12]
+    rows = conn.execute(
+        "SELECT id FROM agents WHERE id LIKE ?",
+        (f"agent-{parent_digest}{SUBAGENT_MARKER}%",),
+    ).fetchall()
+    return [row["id"] for row in rows]
+
+
 def resolve_agent_id(
-    session_id: str | None = None, cwd: str | None = None
+    session_id: str | None = None,
+    cwd: str | None = None,
+    *,
+    subagent_id: str | None = None,
 ) -> str:
     """Resolve the current agent's stable id.
 
@@ -338,6 +364,10 @@ def resolve_agent_id(
        agents — which would make a session block its *own* locked files.
     3. A persisted per-repo local id (``.claude/coordination/current-agent``).
 
+    *subagent_id* is the ``agent_id`` Claude Code puts in a hook payload when the
+    hook fires inside a subagent. Its hash is appended to the session's id, so each
+    subagent of a session is a separate agent. ``AGENT_SYNC_ID`` still wins.
+
     *cwd* is still accepted (and recorded elsewhere on the agent row) but no
     longer affects identity.
     """
@@ -352,7 +382,15 @@ def resolve_agent_id(
     )
     if sid:
         digest = hashlib.sha1(sid.strip().encode("utf-8")).hexdigest()[:12]
-        return f"agent-{digest}"
+        parent_id = f"agent-{digest}"
+        if subagent_id and subagent_id.strip():
+            sub_digest = hashlib.sha1(subagent_id.strip().encode("utf-8")).hexdigest()[:12]
+            return f"{parent_id}{SUBAGENT_MARKER}{sub_digest}"
+        return parent_id
+
+    if subagent_id and subagent_id.strip():
+        sub_digest = hashlib.sha1(subagent_id.strip().encode("utf-8")).hexdigest()[:12]
+        return f"agent{SUBAGENT_MARKER}{sub_digest}"
 
     return paths.read_or_create_local_agent_id()
 

@@ -56,6 +56,17 @@
         ]
       }
     ],
+    "SubagentStop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-sync hook subagent-stop"
+          }
+        ]
+      }
+    ],
     "SessionEnd": [
       {
         "matcher": "",

@@ -281,7 +281,7 @@ edit (locks); there is no mid-tool-call interrupt — see [Limitations](#limitat
 | `agent-sync uninstall [--purge]` | Remove what `install` added (`--purge` also deletes the data). |
 | `agent-sync doctor [--json]` | Check the setup and print fixes. |
 | `agent-sync mcp [--root DIR]` | Run the MCP server over stdio. |
-| `agent-sync hook {session-start,user-prompt-submit,pre-tool-use,post-tool-use,stop,session-end}` | Hook entry points (read JSON from stdin). |
+| `agent-sync hook {session-start,user-prompt-submit,pre-tool-use,post-tool-use,stop,subagent-stop,session-end}` | Hook entry points (read JSON from stdin). |
 
 Run `agent-sync --help` or `agent-sync <command> --help` for details.
 
@@ -295,14 +295,34 @@ block from [`examples/settings.json`](examples/settings.json) into your repo's
 | --- | --- | --- |
 | `SessionStart` | (all) | Garbage-collect stale agents/expired locks; register/heartbeat the agent; inject compact status into context. With `AGENT_SYNC_AUTO_CLAIM=1`, also hand a free agent its next task (`claim-next`). |
 | `UserPromptSubmit` | (all) | Push any undelivered messages (directed + broadcast) into context for this turn. |
-| `PreToolUse` | `Edit\|Write\|MultiEdit\|NotebookEdit\|Bash\|PowerShell` | **Block (exit 2)** if a file the call writes is locked by another active agent. Shell commands are parsed best-effort. |
+| `PreToolUse` | `Edit\|Write\|MultiEdit\|NotebookEdit\|Bash\|PowerShell` | **Block (exit 2)** if a file the call writes is locked by another active agent. Shell commands are parsed best-effort. Also stops a subagent's `agent-sync lock` (and similar) in Bash if it would act as the parent session, and prints the corrected command. |
 | `PostToolUse` | same | Log the write, set the agent's current file, renew its lease on that file. |
 | `Stop` | (all) | **Block turn-end** (`decision: block`) while a message addressed to *this* agent is still undelivered, so it reacts before stopping. |
-| `SessionEnd` | (all) | Mark the agent offline, which frees its locks and tasks for others right away (rows are kept unless `AGENT_SYNC_AUTO_RELEASE_LOCKS=1`). |
+| `SubagentStop` | (all) | Mark the finished subagent offline and release its locks (never the parent session's). |
+| `SessionEnd` | (all) | Mark the agent offline, which frees its locks and tasks for others right away (rows are kept unless `AGENT_SYNC_AUTO_RELEASE_LOCKS=1`). Locks left by the session's subagents are released. |
 
 If `agent-sync` isn't on `PATH`, use
 [`examples/settings.skill-path.json`](examples/settings.skill-path.json), which
 calls the bundled launcher: `python .claude/skills/agent-sync/scripts/agent-sync ...`.
+
+### Subagents
+
+Subagents of one Claude Code session share its session id. Hooks also receive an
+`agent_id`, which agent-sync uses to treat each subagent as its own agent.
+
+- Shell commands can't see the `agent_id`. If a subagent runs `agent-sync lock`,
+  `unlock`, `renew`, `append`, `claim-task` or `claim-next` in Bash without its own
+  id, the `PreToolUse` hook stops the command and prints it again with the right
+  `AGENT_SYNC_ID`. The subagent then runs that version.
+- A subagent's lock blocks its siblings and the parent session. A lock held by the
+  parent does not block its own subagents.
+- Subagents have to take locks themselves. Editing a file does not lock it.
+- `SubagentStop` may not fire when a subagent is stopped early, for example with
+  `TaskStop`. Its locks then stay until the session ends, the subagent goes stale,
+  or the TTL expires. To free one by hand, run `agent-sync unlock FILE --force`.
+
+If you set the repo up with an older version, run `agent-sync install` again to add
+the `SubagentStop` hook.
 
 **Opt-in behaviours.** Two flags are off by default; enable them by setting
 environment variables where the hooks run (for example an `"env"` block in
@@ -316,10 +336,11 @@ environment variables where the hooks run (for example an `"env"` block in
 
 **Tuning.** A couple of thresholds can be overridden via the environment:
 
-- `AGENT_SYNC_ID` — act as a specific agent id (set a distinct value per parallel
-  subagent so their locks stay mutually exclusive; otherwise identity is
-  auto-detected from the Claude Code session). `agent-sync whoami` shows the
-  resolved id and its source.
+- `AGENT_SYNC_ID` — act as a specific agent id; otherwise identity is
+  auto-detected from the Claude Code session. `agent-sync whoami` shows the
+  resolved id and its source. If you set it for a whole Claude Code session, all
+  its subagents count as one agent. A subagent should use the id the hook prints
+  (see [Subagents](#subagents)).
 - `AGENT_SYNC_STALE_MINUTES` / `AGENT_SYNC_OFFLINE_MINUTES` — how long without a
   check-in before an agent is considered stale (default 15) / offline (default
   120). Lower them for short-lived sessions, raise them for long quiet ones.
@@ -442,6 +463,9 @@ your `.gitignore`.
   OS-level file locking.
 - In MCP clients other than Claude Code nothing intercepts edits, so locks
   depend on the model following the tool instructions.
+- When a subagent calls agent-sync through PowerShell, a script, or MCP, the call
+  acts as the parent session. A lock taken that way does not protect the file from
+  other subagents of the same session.
 - The MCP server keeps the session id it started with. After `/clear` in Claude
   Code, hooks see a new session id, so an MCP-held lock would then belong to
   "someone else". Use the skill/CLI in Claude Code, or set `AGENT_SYNC_ID`.
@@ -451,7 +475,8 @@ your `.gitignore`.
   per-repo local id. Because hooks and the skill both key off the same session
   id, they resolve to the same agent — so you never get blocked from editing a
   file *you* locked. Outside Claude Code with none of those set, all sessions in
-  a repo share the local id and look like one agent.
+  a repo share the local id and look like one agent. Inside a
+  subagent, hooks also use its `agent_id`; see [Subagents](#subagents).
 - One machine. Projects on the same machine can see and message each other;
   there is no cross-machine coordination.
 - Messaging is **pushed** by the `UserPromptSubmit`/`Stop` hooks (so a message

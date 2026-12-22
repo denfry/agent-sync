@@ -20,8 +20,8 @@ import sys
 from pathlib import Path
 from typing import TextIO
 
-from . import db, locks, messages, paths, render, shellwrites, tasks
-from .models import AGENT_OFFLINE, Task
+from . import clicalls, db, locks, messages, paths, render, shellwrites, tasks
+from .models import AGENT_ACTIVE, AGENT_OFFLINE, Task
 
 # Tools whose ``tool_input`` names the file they change, and the key holding it.
 FILE_EDIT_TOOLS = {
@@ -63,8 +63,79 @@ def _truthy(value: str | None) -> bool:
     return (value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _raw_subagent_id(payload: dict) -> str | None:
+    raw = payload.get("agent_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
 def _agent_id(payload: dict) -> str:
+    return db.resolve_agent_id(
+        payload.get("session_id"),
+        payload.get("cwd"),
+        subagent_id=_raw_subagent_id(payload),
+    )
+
+
+def _parent_id(payload: dict) -> str:
+    """Return the session's own id, even when the hook fires inside a subagent."""
     return db.resolve_agent_id(payload.get("session_id"), payload.get("cwd"))
+
+
+def _wrong_identity_message(payload: dict, agent_id: str) -> str | None:
+    """Explain how to rerun an agent-sync call made without the subagent's id.
+
+    A subagent's shell only knows the session id, so its ``agent-sync lock`` would
+    belong to the parent session. Returns ``None`` if there is nothing to fix.
+    """
+    if payload.get("tool_name") != "Bash" or not db.is_subagent_id(agent_id):
+        return None
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str):
+        return None
+    if not clicalls.misidentified(command, agent_id):
+        return None
+    fixed = clicalls.with_agent_id(command, agent_id)
+    if fixed is not None:
+        advice = f"Run this instead:\n{fixed}\n"
+    else:
+        advice = f"Set AGENT_SYNC_ID to {agent_id} for every agent-sync call in it.\n"
+    return (
+        "[agent-sync] NOT RUN: you are a subagent, and this command does not use "
+        f"your own agent id. {advice}"
+        "Use the same id for your later agent-sync calls. If your parent session "
+        f"[{_parent_id(payload)}] holds the lock, you can still edit the file, but "
+        "so can its other subagents.\n"
+    )
+
+
+def _heartbeat_hook_agent(
+    conn: sqlite3.Connection, payload: dict, agent_id: str
+) -> None:
+    """Heartbeat *agent_id*; a subagent seen for the first time gets a name and role."""
+    sub_id = _raw_subagent_id(payload)
+    if sub_id is not None and db.get_agent(conn, agent_id) is None:
+        raw_type = payload.get("agent_type")
+        agent_type = (
+            raw_type.strip()
+            if isinstance(raw_type, str) and raw_type.strip()
+            else None
+        )
+        short_sub = sub_id[:12]
+        name = f"{agent_type} ({short_sub})" if agent_type else f"subagent ({short_sub})"
+        db.ensure_agent(
+            conn,
+            agent_id,
+            name=name,
+            role=agent_type,
+            session_id=payload.get("session_id"),
+            cwd=payload.get("cwd"),
+            status=AGENT_ACTIVE,
+        )
+        return
+    db.heartbeat(conn, agent_id)
 
 
 def _edited_path(payload: dict) -> str | None:
@@ -219,21 +290,33 @@ def hook_pre_tool_use(
     """Block (exit 2) if a file this tool call writes is locked by another agent.
 
     Covers the file-editing tools exactly and shell commands heuristically (see
-    :mod:`agent_sync.shellwrites`).
+    :mod:`agent_sync.shellwrites`). A lock held by the parent session does not
+    block its own subagents.
+
+    Also blocks a subagent's ``agent-sync lock`` (and similar) in Bash if it would
+    act under another id, and prints the corrected command (see
+    :mod:`agent_sync.clicalls`).
     """
     err = err if err is not None else sys.stderr
     own = conn is None
     try:
+        agent_id = _agent_id(payload)
+        wrong_identity = _wrong_identity_message(payload, agent_id)
         targets = _target_paths(payload)
-        if not targets:
+        if not targets and wrong_identity is None:
             return 0  # nothing this hook can attribute to a file
         if conn is None:
             conn = db.connect()
-        agent_id = _agent_id(payload)
+        if wrong_identity is not None:
+            # Register now: the CLI would name the agent after the directory.
+            _heartbeat_hook_agent(conn, payload, agent_id)
+            err.write(wrong_identity)
+            return 2
+        allowed = {agent_id, _parent_id(payload)}
         via_shell = payload.get("tool_name") in SHELL_TOOLS
         for norm in targets:
             lock = locks.active_lock_for(conn, norm)
-            if lock is None or lock.owner_agent_id == agent_id:
+            if lock is None or lock.owner_agent_id in allowed:
                 continue
             owner = db.get_agent(conn, lock.owner_agent_id)
             owner_name = owner.name if owner else lock.owner_agent_id
@@ -242,12 +325,13 @@ def hook_pre_tool_use(
             err.write(
                 f"[agent-sync] BLOCKED: {norm} is locked by {owner_name} "
                 f"[{lock.owner_agent_id}] until {lock.expires_at}{reason}.{how}\n"
-                f"Coordinate via `agent-sync send --to {owner_name} "
-                f'--message "..."`, wait with `agent-sync lock {norm} --wait`, '
-                f"or work on something else.\n"
+                f"Do NOT bypass this lock via Bash, PowerShell, or scripts. "
+                f'Wait with `agent-sync lock "{norm}" --wait`, coordinate via '
+                f'`agent-sync send --to {lock.owner_agent_id} --message "..."`, '
+                f"work on something else, or finish and report the conflict.\n"
             )
             return 2  # fail closed
-        db.heartbeat(conn, agent_id)
+        _heartbeat_hook_agent(conn, payload, agent_id)
     except Exception:
         return 0  # fail open on anything unexpected
     finally:
@@ -282,11 +366,13 @@ def hook_post_tool_use(
                 tool_name=tool,
                 file_path=norm,
             )
-            locks.touch_lease(conn, agent_id, norm)
+            for owner in {agent_id, _parent_id(payload)}:
+                locks.touch_lease(conn, owner, norm)
         if targets:
+            _heartbeat_hook_agent(conn, payload, agent_id)
             db.set_presence(conn, agent_id, current_file=targets[-1])
         else:
-            db.heartbeat(conn, agent_id)
+            _heartbeat_hook_agent(conn, payload, agent_id)
     except Exception:
         return 0
     finally:
@@ -418,6 +504,44 @@ def hook_session_end(
         if _truthy(os.environ.get("AGENT_SYNC_AUTO_RELEASE_LOCKS")):
             for lock in locks.owned_locks(conn, agent_id):
                 locks.release_lock(conn, agent_id, lock.file_path, force=True)
+        session_id = payload.get("session_id")
+        if (
+            isinstance(session_id, str)
+            and session_id.strip()
+            and _raw_subagent_id(payload) is None
+        ):
+            for sub_id in db.subagent_ids_for_session(conn, session_id):
+                if db.get_agent(conn, sub_id) is not None:
+                    db.set_agent_status(conn, sub_id, AGENT_OFFLINE)
+                for lock in locks.owned_locks(conn, sub_id):
+                    locks.release_lock(conn, sub_id, lock.file_path, force=True)
+    except Exception:
+        return 0
+    finally:
+        if own and conn is not None:
+            conn.close()
+    return 0
+
+
+def hook_subagent_stop(
+    payload: dict, *, conn: sqlite3.Connection | None = None
+) -> int:
+    """Mark a finishing subagent offline and release only its own locks.
+
+    Does nothing if the payload has no ``agent_id`` or ``AGENT_SYNC_ID`` is set for
+    the whole session. The locks then belong to the parent, which is still working.
+    """
+    own = conn is None
+    try:
+        agent_id = _agent_id(payload)
+        if _raw_subagent_id(payload) is None or not db.is_subagent_id(agent_id):
+            return 0
+        if conn is None:
+            conn = db.connect()
+        if db.get_agent(conn, agent_id) is not None:
+            db.set_agent_status(conn, agent_id, AGENT_OFFLINE)
+        for lock in locks.owned_locks(conn, agent_id):
+            locks.release_lock(conn, agent_id, lock.file_path, force=True)
     except Exception:
         return 0
     finally:
@@ -433,6 +557,7 @@ HANDLERS = {
     "pre-tool-use": hook_pre_tool_use,
     "post-tool-use": hook_post_tool_use,
     "stop": hook_stop,
+    "subagent-stop": hook_subagent_stop,
     "session-end": hook_session_end,
 }
 
